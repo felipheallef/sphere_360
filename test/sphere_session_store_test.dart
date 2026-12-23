@@ -170,6 +170,14 @@ void main() {
     expect(loaded.frames.single.orientation!.w, 1);
     expect(loaded.frames.single.orientation!.timestampNanos, 123);
     expect(loaded.capturePlanId, 'compact13');
+
+    final poseMetadata = await store().loadSessionMetadata('with_metadata');
+    expect(poseMetadata, isNotNull);
+    expect(poseMetadata!.frames, hasLength(1));
+    expect(poseMetadata.frames.single.filePath, path);
+    expect(poseMetadata.frames.single.quaternion.w, closeTo(1.0, 1e-6));
+    expect(poseMetadata.frames.single.fov.horizontalDeg, 79.10);
+    expect(poseMetadata.frames.single.fov.verticalDeg, 95.51);
   });
 
   test(

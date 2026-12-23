@@ -1,5 +1,17 @@
 library;
 
+export 'core/math/quaternion_math.dart';
+export 'core/math/spherical_grid.dart';
+export 'core/isolates/capture_persistence_isolate.dart';
+export 'core/isolates/processing_isolate.dart';
+export 'features/capture/models/session_metadata.dart';
+export 'features/capture/services/imu_sensor_fusion_service.dart';
+export 'features/capture/controllers/spatial_capture_controller.dart';
+export 'features/capture/presentation/spatial_hud_painter.dart';
+export 'features/processing/models/stitching_models.dart';
+export 'features/processing/services/equirectangular_stitching_service.dart';
+export 'features/processing/services/rectilinear_ai_edit_service.dart';
+export 'features/viewer/presentation/equirectangular_panorama_viewer.dart';
 export 'src/logging/sphere_logger.dart';
 export 'src/capture/models/sphere_capture_session.dart';
 export 'src/capture/models/sphere_stored_session.dart';

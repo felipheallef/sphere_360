@@ -12,6 +12,10 @@ dependencies:
     sdk: flutter
   plugin_platform_interface: ^2.0.2
   camera: ^0.12.2
+  dchs_motion_sensors: ^3.0.0
+  vector_math: ^2.4.4
+  panorama_viewer: ^3.0.0
+  image: ^4.5.4
   path_provider: ^2.1.6
   image_size_getter: ^2.4.1
   talker_flutter: ^5.3.0

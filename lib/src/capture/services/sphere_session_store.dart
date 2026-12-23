@@ -3,7 +3,11 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:path_provider/path_provider.dart';
+import 'package:vector_math/vector_math_64.dart';
 
+import '../../../core/isolates/capture_persistence_isolate.dart';
+import '../../../core/math/quaternion_math.dart';
+import '../../../features/capture/models/session_metadata.dart';
 import '../../orientation/sphere_orientation.dart';
 import '../../camera/models/sphere_camera_calibration.dart';
 import '../models/sphere_capture_session.dart';
@@ -83,7 +87,7 @@ class SphereSessionStore {
 
   Future<void> saveSession(SphereCaptureSession session) async {
     final directory = await sessionDirectory(session.id);
-    final manifest = File('${directory.path}/session.json');
+    final persistence = CapturePersistenceIsolate();
     final data = {
       'id': session.id,
       'createdAt': session.createdAt.toUtc().toIso8601String(),
@@ -122,7 +126,48 @@ class SphereSessionStore {
           },
       ],
     };
-    await manifest.writeAsString(jsonEncode(data), flush: true);
+
+    final metadata = SessionMetadata(
+      sessionId: session.id,
+      createdAtMs: session.createdAt.millisecondsSinceEpoch,
+      cameraId: session.cameraId,
+      frames: [
+        for (var i = 0; i < session.frames.length; i++)
+          FramePoseMetadata.fromQuaternion(
+            id:
+                session.frames[i].targetId ??
+                'frame_${(i + 1).toString().padLeft(3, '0')}',
+            filePath: session.frames[i].path,
+            quaternion: session.frames[i].orientation == null
+                ? Quaternion.identity()
+                : QuaternionMath.fromXYZW(
+                    session.frames[i].orientation!.x,
+                    session.frames[i].orientation!.y,
+                    session.frames[i].orientation!.z,
+                    session.frames[i].orientation!.w,
+                  ),
+            fov: FrameFovData(
+              horizontalDeg: session.horizontalFov ?? 70.0,
+              verticalDeg: session.verticalFov ?? 55.0,
+            ),
+            timestampMs: session.frames[i].capturedAt.millisecondsSinceEpoch,
+          ),
+      ],
+    );
+
+    await persistence.writeRawJson(
+      targetPath: '${directory.path}/session.json',
+      payload: data,
+    );
+    await persistence.writeSessionMetadata(
+      sessionDirectoryPath: directory.path,
+      metadata: metadata,
+    );
+  }
+
+  Future<SessionMetadata?> loadSessionMetadata(String sessionId) async {
+    final directory = await sessionDirectory(sessionId);
+    return CapturePersistenceIsolate().readSessionMetadata(directory.path);
   }
 
   Future<void> saveCalibrationReport(

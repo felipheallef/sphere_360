@@ -3,8 +3,9 @@
 // ignore_for_file: prefer_initializing_formals
 
 import 'package:camera/camera.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
 
+import '../../../features/capture/controllers/spatial_capture_controller.dart';
 import '../models/camera_optics.dart';
 import '../services/camera_optics_service.dart';
 import 'sphere_camera_backend.dart';
@@ -12,20 +13,29 @@ import 'sphere_camera_backend.dart';
 class FlutterCameraBackend implements SphereCameraBackend {
   FlutterCameraBackend({
     CameraLensDirection lensDirection = CameraLensDirection.back,
-  }) : _lensDirection = lensDirection;
+    String? preferredCameraId,
+  }) : _lensDirection = lensDirection,
+       _preferredCameraId = preferredCameraId;
 
   final CameraLensDirection _lensDirection;
+  final String? _preferredCameraId;
   final CameraOpticsService _opticsService = CameraOpticsService();
 
   CameraController? _controller;
   CameraDescription? _description;
+  bool _opticalLockAttempted = false;
   bool _exposureLocked = false;
+  bool _focusLocked = false;
 
   @override
   String? get cameraId => _description?.name;
 
   @override
   bool get isInitialized => _controller?.value.isInitialized == true;
+
+  bool get exposureLocked => _exposureLocked;
+
+  bool get focusLocked => _focusLocked;
 
   CameraController get _activeController {
     final controller = _controller;
@@ -46,10 +56,7 @@ class FlutterCameraBackend implements SphereCameraBackend {
       throw StateError('Nenhuma câmera encontrada.');
     }
 
-    final description = cameras.firstWhere(
-      (camera) => camera.lensDirection == _lensDirection,
-      orElse: () => cameras.first,
-    );
+    final description = await _selectBestDescription(cameras);
 
     final controller = CameraController(
       description,
@@ -61,11 +68,56 @@ class FlutterCameraBackend implements SphereCameraBackend {
       await controller.initialize();
       _description = description;
       _controller = controller;
+      _opticalLockAttempted = false;
       _exposureLocked = false;
+      _focusLocked = false;
     } catch (_) {
       await controller.dispose();
       rethrow;
     }
+  }
+
+  Future<CameraDescription> _selectBestDescription(
+    List<CameraDescription> cameras,
+  ) async {
+    final preferredId = _preferredCameraId;
+    if (preferredId != null && preferredId.isNotEmpty) {
+      for (final camera in cameras) {
+        if (camera.name == preferredId) {
+          return camera;
+        }
+      }
+    }
+
+    if (_lensDirection != CameraLensDirection.back) {
+      return cameras.firstWhere(
+        (camera) => camera.lensDirection == _lensDirection,
+        orElse: () => cameras.first,
+      );
+    }
+
+    final backCameras = cameras
+        .where((camera) => camera.lensDirection == CameraLensDirection.back)
+        .toList(growable: false);
+    final fovByCameraId = <String, double>{};
+    if (backCameras.length > 1) {
+      for (final camera in backCameras) {
+        try {
+          final optics = await _opticsService.getCameraOptics(
+            cameraId: camera.name,
+          );
+          final fov = optics.estimatedHorizontalFovDeg;
+          if (fov != null && fov > 0) {
+            fovByCameraId[camera.name] = fov;
+          }
+        } catch (_) {}
+      }
+    }
+
+    return CameraOpticalGuard.selectWidestBackCamera(
+      cameras,
+      horizontalFovByCameraId: fovByCameraId,
+    );
   }
 
   @override
@@ -91,9 +143,6 @@ class FlutterCameraBackend implements SphereCameraBackend {
       throw StateError('A câmera CameraX não informou o tamanho do preview.');
     }
 
-    // CameraPreview aplica a rotação da orientação do dispositivo internamente.
-    // CameraPreview uses the inverse aspect ratio in portrait and rotates
-    // the texture itself according to the device orientation.
     final quarterTurns = screenQuarterTurns.isOdd ? 0 : 1;
     return SphereCameraPreviewGeometry(
       width: size.width,
@@ -106,13 +155,13 @@ class FlutterCameraBackend implements SphereCameraBackend {
   Future<SphereCameraPhoto> capture() async {
     final controller = _activeController;
     final picture = await controller.takePicture();
-    if (!_exposureLocked) {
-      _exposureLocked = true;
-      try {
-        await controller.setExposureMode(ExposureMode.locked);
-      } catch (_) {
-        // Alguns dispositivos/backends podem não suportar trava de exposição.
-      }
+    if (!_opticalLockAttempted) {
+      _opticalLockAttempted = true;
+      final lockResult = await CameraOpticalGuard.lockExposureAndFocus(
+        controller,
+      );
+      _exposureLocked = lockResult.exposureLocked;
+      _focusLocked = lockResult.focusLocked;
     }
     return SphereCameraPhoto(path: picture.path);
   }
@@ -122,7 +171,9 @@ class FlutterCameraBackend implements SphereCameraBackend {
     final controller = _controller;
     _controller = null;
     _description = null;
+    _opticalLockAttempted = false;
     _exposureLocked = false;
+    _focusLocked = false;
     await controller?.dispose();
   }
 }

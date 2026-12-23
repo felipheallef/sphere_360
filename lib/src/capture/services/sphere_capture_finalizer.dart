@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:image_size_getter/file_input.dart';
 import 'package:image_size_getter/image_size_getter.dart';
 
+import '../../../core/isolates/capture_persistence_isolate.dart';
 import '../../camera/backends/camera2_backend.dart';
 import '../../camera/backends/flutter_camera_backend.dart';
 import '../../camera/backends/sphere_camera_backend.dart';
@@ -37,7 +38,9 @@ class SphereCaptureFinalizer {
     final backendKind = option?.backend ?? defaultBackend;
     final cameraId = option?.id ?? camera2CameraId;
     return switch (backendKind) {
-      SphereCameraBackendKind.cameraX => FlutterCameraBackend(),
+      SphereCameraBackendKind.cameraX => FlutterCameraBackend(
+        preferredCameraId: cameraId,
+      ),
       SphereCameraBackendKind.camera2 => Camera2Backend(
         cameraId: cameraId ?? '',
       ),
@@ -101,7 +104,13 @@ class SphereCaptureFinalizer {
 
     final sessionDirectory = await store.sessionDirectory(sessionId);
     final imagePath = '${sessionDirectory.path}/frame_$frameNumber.jpg';
-    final savedImage = await File(picture.path).copy(imagePath);
+    final persisted = await CapturePersistenceIsolate().persistFrame(
+      FramePersistRequest(
+        sourcePath: picture.path,
+        destinationPath: imagePath,
+      ),
+    );
+    final savedImage = File(persisted.destinationPath);
 
     if (frameNumber == 1) {
       final size = ImageSizeGetter.getSizeResult(FileInput(savedImage)).size;
