@@ -173,7 +173,12 @@ internal class SphereMultiBandBlender(
                 if (w > 1e-6f) sum[i] / w else 0f
             }
 
-        /** Downsample 2x com filtro binomial separável [1, 4, 6, 4, 1]/16 e wrap horizontal. */
+        /**
+         * Downsample 2x com filtro binomial separável [1, 4, 6, 4, 1]/16,
+         * periodicidade horizontal (0°/360°) e reflexão polar cruzada nos polos:
+         *   y < 0  => (-y - 1, (x + W/2) mod W)
+         *   y >= H => (2H - 1 - y, (x + W/2) mod W)
+         */
         fun downsample(src: FloatArray, sw: Int, sh: Int, dw: Int, dh: Int): FloatArray {
             val tmp = FloatArray(dw * sh)
             for (y in 0 until sh) {
@@ -196,39 +201,47 @@ internal class SphereMultiBandBlender(
                 }
             }
             val dst = FloatArray(dw * dh)
+            val halfDw = dw / 2
+            fun sampleSpherical(x: Int, y: Int): Float = when {
+                y < 0 -> tmp[(-y - 1).coerceIn(0, sh - 1) * dw + (x + halfDw) % dw]
+                y >= sh -> tmp[(2 * sh - 1 - y).coerceIn(0, sh - 1) * dw + (x + halfDw) % dw]
+                else -> tmp[y * dw + x]
+            }
             for (dy in 0 until dh) {
                 val sy = dy * 2
-                val yM2 = (sy - 2).coerceIn(0, sh - 1) * dw
-                val yM1 = (sy - 1).coerceIn(0, sh - 1) * dw
-                val y0 = sy.coerceIn(0, sh - 1) * dw
-                val yP1 = (sy + 1).coerceIn(0, sh - 1) * dw
-                val yP2 = (sy + 2).coerceIn(0, sh - 1) * dw
                 val dRow = dy * dw
                 for (dx in 0 until dw) {
                     dst[dRow + dx] = (
-                        tmp[yM2 + dx] +
-                            4f * tmp[yM1 + dx] +
-                            6f * tmp[y0 + dx] +
-                            4f * tmp[yP1 + dx] +
-                            tmp[yP2 + dx]
+                        sampleSpherical(dx, sy - 2) +
+                            4f * sampleSpherical(dx, sy - 1) +
+                            6f * sampleSpherical(dx, sy) +
+                            4f * sampleSpherical(dx, sy + 1) +
+                            sampleSpherical(dx, sy + 2)
                         ) * 0.0625f
                 }
             }
             return dst
         }
 
-        /** Upsample bilinear com wrap horizontal (0°/360°) e clamp vertical. */
+        /**
+         * Upsample bilinear com wrap horizontal (0°/360°) e reflexão polar
+         * cruzada nos polos para evitar artefatos de pinch no zênite/nadir.
+         */
         fun upsample(src: FloatArray, sw: Int, sh: Int, dw: Int, dh: Int): FloatArray {
             val dst = FloatArray(dw * dh)
             val scaleX = sw.toFloat() / dw.toFloat()
             val scaleY = sh.toFloat() / dh.toFloat()
+            val halfSw = sw / 2
+            fun sampleSpherical(x: Int, y: Int): Float = when {
+                y < 0 -> src[(-y - 1).coerceIn(0, sh - 1) * sw + (x + halfSw) % sw]
+                y >= sh -> src[(2 * sh - 1 - y).coerceIn(0, sh - 1) * sw + (x + halfSw) % sw]
+                else -> src[y * sw + x]
+            }
             for (dy in 0 until dh) {
-                val fy = ((dy + 0.5f) * scaleY - 0.5f).coerceIn(0f, (sh - 1).toFloat())
-                val y0 = fy.toInt()
-                val y1 = min(sh - 1, y0 + 1)
+                val fy = (dy + 0.5f) * scaleY - 0.5f
+                val y0 = kotlin.math.floor(fy.toDouble()).toInt()
+                val y1 = y0 + 1
                 val wy = fy - y0
-                val row0 = y0 * sw
-                val row1 = y1 * sw
                 val dRow = dy * dw
                 for (dx in 0 until dw) {
                     var fx = (dx + 0.5f) * scaleX - 0.5f
@@ -236,10 +249,10 @@ internal class SphereMultiBandBlender(
                     val x0 = fx.toInt() % sw
                     val x1 = (x0 + 1) % sw
                     val wx = fx - fx.toInt()
-                    val v00 = src[row0 + x0]
-                    val v10 = src[row0 + x1]
-                    val v01 = src[row1 + x0]
-                    val v11 = src[row1 + x1]
+                    val v00 = sampleSpherical(x0, y0)
+                    val v10 = sampleSpherical(x1, y0)
+                    val v01 = sampleSpherical(x0, y1)
+                    val v11 = sampleSpherical(x1, y1)
                     val top = v00 + (v10 - v00) * wx
                     val bot = v01 + (v11 - v01) * wx
                     dst[dRow + dx] = top + (bot - top) * wy

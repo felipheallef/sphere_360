@@ -27,7 +27,12 @@ import kotlin.math.sqrt
 internal class SphereReferencePanoramaGenerator {
     data class Frame(val path: File, var quaternion: Quaternion, val k: K)
     data class K(val fx: Double, val fy: Double, val cx: Double, val cy: Double)
-    data class LowProjection(val pixels: IntArray, val valid: BooleanArray, val score: FloatArray)
+    data class LowProjection(
+        val pixels: IntArray,
+        val valid: BooleanArray,
+        val score: FloatArray,
+        val rSquared: FloatArray = FloatArray(pixels.size),
+    )
 
     fun generate(
         sessionDirectory: File,
@@ -77,6 +82,7 @@ internal class SphereReferencePanoramaGenerator {
         val lowStage = computeSeamLabelsGainsAndMultiBand(frames, lowW, lowH)
         val labels = lowStage.labels
         val gains = lowStage.gains
+        val vignette = lowStage.vignette
         val width = 4096
         val height = 2048
         val seamBand = computeSeamBand(
@@ -89,6 +95,7 @@ internal class SphereReferencePanoramaGenerator {
             frames,
             labels,
             gains,
+            vignette,
             width,
             height,
             lowW,
@@ -120,9 +127,9 @@ internal class SphereReferencePanoramaGenerator {
         val report = JSONObject()
             .put("method", "codigo_algoritmo_sphere360_reference")
             .put("requestedComposition", requested)
-            .put("executedComposition", "ICM_COLOR_GRAD_PLUS_MULTIBAND_RGB_LINEAR_4K")
+            .put("executedComposition", "GRAPHCUT_SEAM_VIGNETTE_MULTIBAND_RGB_LINEAR_4K")
             .put("algorithmSource", "codigo_algoritmo_sphere360/pipeline_panorama_360_kotlin_referencia.py")
-            .put("pdiSource", "multiband_laplacian_rgb_4k")
+            .put("pdiSource", "graphcut_vignette_multiband_laplacian_4k")
             .put("fallbackUsed", false)
             .put("photosProcessed", frames.size)
             .put("width", width).put("height", height)
@@ -130,6 +137,8 @@ internal class SphereReferencePanoramaGenerator {
             .put("uncoveredPixelPercent", 100.0 - coverage)
             .put("lowResolution", "${lowW}x${lowH}")
             .put("exposureGains", gains.map { it.g })
+            .put("vignetteC1", vignette.c1)
+            .put("vignetteC2", vignette.c2)
             .put("microHolesFilled", microHolesFilled)
             .put("nadirPatchApplied", nadirPatch.applied)
             .put("nadirPatchDegrees", nadirPatch.patchDegrees)
@@ -150,14 +159,15 @@ internal class SphereReferencePanoramaGenerator {
     private data class LowStageResult(
         val labels: IntArray,
         val gains: List<RgbGain>,
+        val vignette: SphereVignetteCalibrator.VignetteModel,
         val multiBandLow: Triple<FloatArray, FloatArray, FloatArray>,
     )
 
     /**
      * Mantém as projeções em baixa resolução isoladas neste escopo para que a
      * memória seja liberada pelo GC antes de alocar o buffer 4K em composeHigh().
-     * Calcula seam labels, ganhos globais por canal RGB em espaço linear e as
-     * bandas de média/baixa frequência via Multi-Band Blending (Burt & Adelson).
+     * Calcula Graph-Cut seam labels, ganhos globais RGB, vinheta radial conjunta
+     * (Goldman 2010) e pirâmide Multi-Band de 5 níveis com contorno esférico.
      */
     private fun computeSeamLabelsGainsAndMultiBand(
         frames: List<Frame>,
@@ -167,8 +177,9 @@ internal class SphereReferencePanoramaGenerator {
         val low = frames.map { project(it, lowW, lowH) }
         val labels = seamLabels(low, lowW, lowH)
         val gains = exposureGainsRgb(low, frames.size)
+        val vignette = estimateRadialVignette(low, gains)
 
-        val blender = SphereMultiBandBlender(lowW, lowH, levels = 4)
+        val blender = SphereMultiBandBlender(lowW, lowH, levels = 5)
         val n = lowW * lowH
         val linR = FloatArray(n)
         val linG = FloatArray(n)
@@ -183,9 +194,10 @@ internal class SphereReferencePanoramaGenerator {
             for (p in 0 until n) {
                 if (proj.valid[p]) {
                     val c = proj.pixels[p]
-                    linR[p] = (SRGB_TO_LINEAR[(c shr 16) and 0xff] * gr).coerceIn(0f, 1f)
-                    linG[p] = (SRGB_TO_LINEAR[(c shr 8) and 0xff] * gg).coerceIn(0f, 1f)
-                    linB[p] = (SRGB_TO_LINEAR[c and 0xff] * gb).coerceIn(0f, 1f)
+                    val vig = if (vignette.isNeutral) 1f else vignette.inverseGain(proj.rSquared[p].toDouble()).toFloat()
+                    linR[p] = (SRGB_TO_LINEAR[(c shr 16) and 0xff] * gr * vig).coerceIn(0f, 1f)
+                    linG[p] = (SRGB_TO_LINEAR[(c shr 8) and 0xff] * gg * vig).coerceIn(0f, 1f)
+                    linB[p] = (SRGB_TO_LINEAR[c and 0xff] * gb * vig).coerceIn(0f, 1f)
                     seamW[p] = if (labels[p] == i) 1f else 0f
                 } else {
                     linR[p] = 0f
@@ -197,7 +209,39 @@ internal class SphereReferencePanoramaGenerator {
             blender.feed(linR, linG, linB, proj.valid, seamW)
         }
         val multiBandLow = blender.blend()
-        return LowStageResult(labels, gains, multiBandLow)
+        return LowStageResult(labels, gains, vignette, multiBandLow)
+    }
+
+    private fun estimateRadialVignette(
+        projected: List<LowProjection>,
+        gains: List<RgbGain>,
+    ): SphereVignetteCalibrator.VignetteModel {
+        val samples = ArrayList<SphereVignetteCalibrator.Sample>(2048)
+        for (i in projected.indices) {
+            val first = projected[i]
+            val gFirst = gains[i].g
+            for (j in i + 1 until projected.size) {
+                val second = projected[j]
+                val gSecond = gains[j].g
+                for (p in first.pixels.indices step 13) {
+                    if (!first.valid[p] || !second.valid[p]) continue
+                    val r2a = first.rSquared[p].toDouble()
+                    val r2b = second.rSquared[p].toDouble()
+                    if (abs(r2a - r2b) < 0.08) continue
+                    val aSrgb = luminance(first.pixels[p])
+                    val bSrgb = luminance(second.pixels[p])
+                    if (aSrgb !in 30.0..220.0 || bSrgb !in 30.0..220.0) continue
+                    val aLin = linearLuminance(first.pixels[p]) * gFirst
+                    val bLin = linearLuminance(second.pixels[p]) * gSecond
+                    samples += SphereVignetteCalibrator.Sample(
+                        logRatioCorrected = SphereVignetteCalibrator.safeLogRatio(aLin, bLin),
+                        r2First = r2a,
+                        r2Second = r2b,
+                    )
+                }
+            }
+        }
+        return SphereVignetteCalibrator.estimate(samples)
     }
 
     private fun poseReport(
@@ -245,6 +289,7 @@ internal class SphereReferencePanoramaGenerator {
         val pixels = IntArray(width * height)
         val valid = BooleanArray(width * height)
         val score = FloatArray(width * height) { -1f }
+        val rSquared = FloatArray(width * height)
         val q = frame.quaternion.conjugate()
         val lonCos = DoubleArray(width) { cos(PI - 2.0 * PI * (it + .5) / width) }
         val lonSin = DoubleArray(width) { sin(PI - 2.0 * PI * (it + .5) / width) }
@@ -266,20 +311,28 @@ internal class SphereReferencePanoramaGenerator {
                 val nx = abs((u - frame.k.cx) / max(frame.k.cx, 1.0))
                 val ny = abs((v - frame.k.cy) / max(frame.k.cy, 1.0))
                 score[index] = sqrt(max(1.0 - nx, 0.0) * max(1.0 - ny, 0.0)).toFloat()
+                rSquared[index] = ((nx * nx + ny * ny) * 0.5).coerceIn(0.0, 1.0).toFloat()
             }
         }
-        return LowProjection(pixels, valid, score)
+        return LowProjection(pixels, valid, score, rSquared)
     }
 
     private fun seamLabels(projected: List<LowProjection>, width: Int, height: Int): IntArray {
-        // Coarse pass (4x downsampled) uses priority-queue region growing that
-        // traverses high-contrast/parallax objects rapidly so seams meet in
-        // smooth, low-disagreement areas (floor, walls, ceiling).
+        // Coarse pass (4x downsampled): inicialização por Dijkstra multi-source
+        // seguida de otimização global Graph-Cut α-expansion com wrap 360°.
         val coarseW = max(16, width / 4)
         val coarseH = max(8, height / 4)
         val coarseProjected = projected.map { downsampleProjection(it, width, height, coarseW, coarseH) }
-        val coarseLabels = computeCoarseSeamLabels(coarseProjected, coarseW, coarseH)
-        refineSeamLabels(coarseProjected, coarseLabels, coarseW, coarseH, iterations = 4)
+        val initialCoarseLabels = computeCoarseSeamLabels(coarseProjected, coarseW, coarseH)
+        val coarseGradients = coarseProjected.map { computeGradientMap(it, coarseW, coarseH) }
+        val coarseLabels = SphereGraphCutSeamFinder.findSeams(
+            projected = coarseProjected,
+            gradients = coarseGradients,
+            initialLabels = initialCoarseLabels,
+            width = coarseW,
+            height = coarseH,
+            cycles = 2,
+        )
 
         val labels = IntArray(width * height) { -1 }
         for (y in 0 until height) {
@@ -699,6 +752,7 @@ internal class SphereReferencePanoramaGenerator {
         frames: List<Frame>,
         labels: IntArray,
         gains: List<RgbGain>,
+        vignette: SphereVignetteCalibrator.VignetteModel,
         width: Int,
         height: Int,
         lowW: Int,
@@ -740,7 +794,12 @@ internal class SphereReferencePanoramaGenerator {
                     val u = frame.k.cx + frame.k.fx * local.x / depth
                     val v = frame.k.cy - frame.k.fy * local.y / depth
                     if (u < .5 || v < .5 || u >= bitmapW - 1.5 || v >= bitmapH - 1.5) continue
-                    val color = applyGain(sample(bitmapPixels, bitmapW, u, v), gain)
+                    val vig = if (vignette.isNeutral) 1.0 else {
+                        val nx = (u - frame.k.cx) / max(frame.k.cx, 1.0)
+                        val ny = (v - frame.k.cy) / max(frame.k.cy, 1.0)
+                        vignette.inverseGain((nx * nx + ny * ny) * 0.5)
+                    }
+                    val color = applyGain(sample(bitmapPixels, bitmapW, u, v), gain, vig)
                     val p = outRow + x
                     if (isPrimary) {
                         out[p] = color
@@ -998,12 +1057,15 @@ internal class SphereReferencePanoramaGenerator {
         val bl = ((a and 0xff) * w00 + (b and 0xff) * w10 + (c and 0xff) * w01 + (d and 0xff) * w11).toInt().coerceIn(0, 255)
         return (0xff shl 24) or (r shl 16) or (g shl 8) or bl
     }
-    private fun applyGain(color: Int, gain: RgbGain): Int {
-        if (abs(gain.r - 1.0) < 1e-4 && abs(gain.g - 1.0) < 1e-4 && abs(gain.b - 1.0) < 1e-4) return color
-        val r = linearToSrgbByte(SRGB_TO_LINEAR[(color shr 16) and 0xff] * gain.r.toFloat())
-        val gr = linearToSrgbByte(SRGB_TO_LINEAR[(color shr 8) and 0xff] * gain.g.toFloat())
-        val b = linearToSrgbByte(SRGB_TO_LINEAR[color and 0xff] * gain.b.toFloat())
-        return (0xff shl 24) or (r shl 16) or (gr shl 8) or b
+    private fun applyGain(color: Int, gain: RgbGain, radialScale: Double = 1.0): Int {
+        val gr = (gain.r * radialScale).toFloat()
+        val gg = (gain.g * radialScale).toFloat()
+        val gb = (gain.b * radialScale).toFloat()
+        if (abs(gr - 1f) < 1e-4f && abs(gg - 1f) < 1e-4f && abs(gb - 1f) < 1e-4f) return color
+        val r = linearToSrgbByte(SRGB_TO_LINEAR[(color shr 16) and 0xff] * gr)
+        val g = linearToSrgbByte(SRGB_TO_LINEAR[(color shr 8) and 0xff] * gg)
+        val b = linearToSrgbByte(SRGB_TO_LINEAR[color and 0xff] * gb)
+        return (0xff shl 24) or (r shl 16) or (g shl 8) or b
     }
     private fun linearLuminance(color: Int): Double =
         0.2126 * SRGB_TO_LINEAR[(color shr 16) and 0xff] +
