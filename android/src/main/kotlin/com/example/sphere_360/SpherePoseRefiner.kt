@@ -10,12 +10,14 @@ import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.core.MatOfDMatch
 import org.opencv.core.MatOfKeyPoint
+import org.opencv.features2d.AKAZE
 import org.opencv.features2d.DescriptorMatcher
-import org.opencv.features2d.ORB
+import org.opencv.features2d.Feature2D
 import org.opencv.imgproc.Imgproc
 import java.io.File
 import kotlin.math.acos
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -47,8 +49,9 @@ internal class SpherePoseRefiner(
     private val config: Config = Config(),
 ) {
     data class Config(
-        val featureLongEdge: Int = 512,
+        val featureLongEdge: Int = 1024,
         val maxFeatures: Int = 1500,
+        val gridBuckets: Int = 8,
         val ratioTest: Float = .80f,
         val minMatches: Int = 16,
         val minInliers: Int = 12,
@@ -79,7 +82,8 @@ internal class SpherePoseRefiner(
         val elapsedMs: Long,
         val status: String,
         val fallbackReason: String?,
-        val strategy: String = "ORB_BRUTEFORCE_HAMMING_RATIO_RANSAC_JACOBI_LM_HUBER_BA",
+        val strategy: String = "AKAZE_GRID_2PT_RANSAC_JACOBI_LM_HUBER_JOINT_FOCAL_BA",
+        val focalScale: Double = 1.0,
     )
 
     fun refine(frames: List<InputFrame>, mode: SpherePoseRefinementMode): Result {
@@ -113,10 +117,10 @@ internal class SpherePoseRefiner(
         val candidates = overlapCandidates(frames)
         pairsEvaluated = candidates.size
         if (candidates.isEmpty()) return fallback("no_geometric_overlap_pairs")
-        val orb = ORB.create(config.maxFeatures, 1.2f, 8, 31, 0, 2, ORB.HARRIS_SCORE, 31, 20)
+        val akaze = AKAZE.create()
         val features = ArrayList<Features>(frames.size)
         try {
-            frames.forEach { features += extract(it, orb) }
+            frames.forEach { features += extract(it, akaze) }
             val matcher = DescriptorMatcher.create(DescriptorMatcher.BRUTEFORCE_HAMMING)
             val edges = ArrayList<Edge>()
             val observations = ArrayList<Observation>()
@@ -131,7 +135,10 @@ internal class SpherePoseRefiner(
                 ) ?: continue
                 val sensorRelative = original[j].conjugate().multiply(original[i])
                 if (angle(estimate.rotation, sensorRelative) > Math.toRadians(config.maxSensorDeviationDegrees)) continue
+                // Critério probabilístico de validação de par (Brown & Lowe, IJCV 2007):
+                // n_inliers > 5.9 + 0.22 * n_matches.
                 if (estimate.inliers.size < config.minInliers) continue
+                if (estimate.inliers.size <= 5.9 + 0.22 * matches.size) continue
                 edges += Edge(i, j, estimate.rotation, estimate.inliers.size, matches.size)
                 pairsAccepted = edges.size
                 totalInliers += estimate.inliers.size
@@ -144,15 +151,19 @@ internal class SpherePoseRefiner(
                 }
             }
             if (edges.isEmpty()) return fallback("no_pair_passed_match_inlier_or_sensor_consistency")
-            // Warm-start por grafo de rotações seguido de Bundle Adjustment global
-            // (Levenberg-Marquardt em so(3) com perda robusta de Huber, Brown & Lowe 2007).
+            // Warm-start por grafo de rotações seguido de Bundle Adjustment conjunto
+            // (rotações R_i + escala focal compartilhada f, LM + Huber, Brown & Lowe 2007)
+            // e nivelamento global do horizonte pelo consenso de gravidade de todos os frames.
             val warmStart = optimize(original, edges)
-            val refined = bundleAdjust(original, warmStart, observations)
+            val (baPoses, focalScale) = bundleAdjustJoint(original, warmStart, observations)
+            val refined = straightenHorizon(original, baPoses)
             observations.forEach { observation ->
                 val relative = refined[observation.to].conjugate().multiply(refined[observation.from])
+                val aScaled = scaleBearing(observation.fromBearing, focalScale)
+                val bScaled = scaleBearing(observation.toBearing, focalScale)
                 afterError += pixelError(
-                    observation.fromBearing,
-                    observation.toBearing,
+                    aScaled,
+                    bScaled,
                     relative,
                     frames[observation.from],
                     frames[observation.to],
@@ -176,12 +187,13 @@ internal class SpherePoseRefiner(
                 if (errorCount == 0) null else beforeError / errorCount,
                 if (errorCount == 0) null else afterError / errorCount,
                 reports, (System.nanoTime() - start) / 1_000_000, "SUCCESS", null,
+                focalScale = focalScale,
             )
         } catch (t: Throwable) {
             return fallback("exception:${t.javaClass.simpleName}:${t.message ?: "unknown"}")
         } finally {
             features.forEach { it.release() }
-            orb.clear()
+            akaze.clear()
         }
     }
 
@@ -192,11 +204,27 @@ internal class SpherePoseRefiner(
     internal fun bundleAdjustForTest(
         original: List<Quaternion>,
         observations: List<RayObservation>,
-    ): List<Quaternion> = bundleAdjust(
+    ): List<Quaternion> = bundleAdjustJoint(
         original = original,
         initial = original,
         observations = observations.map { Observation(it.from, it.to, it.fromBearing, it.toBearing) },
+        optimizeFocal = false,
+    ).first
+
+    internal fun bundleAdjustJointForTest(
+        original: List<Quaternion>,
+        observations: List<RayObservation>,
+    ): Pair<List<Quaternion>, Double> = bundleAdjustJoint(
+        original = original,
+        initial = original,
+        observations = observations.map { Observation(it.from, it.to, it.fromBearing, it.toBearing) },
+        optimizeFocal = true,
     )
+
+    internal fun straightenHorizonForTest(
+        original: List<Quaternion>,
+        refined: List<Quaternion>,
+    ): List<Quaternion> = straightenHorizon(original, refined)
 
     internal fun estimateRotationForTest(from: List<Vec>, to: List<Vec>, seed: Int = 7): Pair<Quaternion, Int>? =
         estimateRotation(from, to, seed)?.let { it.rotation to it.inliers.size }
@@ -217,27 +245,64 @@ internal class SpherePoseRefiner(
         val fromBearing: Vec,
         val toBearing: Vec,
         val weight: Double = 1.0,
+        val isVisual: Boolean = true,
     )
 
-    private fun extract(frame: InputFrame, orb: ORB): Features {
+    /**
+     * Extração AKAZE em alta resolução (1024 px) com Spatial Grid Bucketing
+     * (8×8 células) para distribuir keypoints uniformemente em toda a foto.
+     */
+    private fun extract(frame: InputFrame, detector: Feature2D): Features {
         val bitmap = oriented(frame.path)
-        val small = Bitmap.createScaledBitmap(bitmap, max(2, bitmap.width * config.featureLongEdge / max(bitmap.width, bitmap.height)), max(2, bitmap.height * config.featureLongEdge / max(bitmap.width, bitmap.height)), true)
+        val targetW = max(2, bitmap.width * config.featureLongEdge / max(bitmap.width, bitmap.height))
+        val targetH = max(2, bitmap.height * config.featureLongEdge / max(bitmap.width, bitmap.height))
+        val small = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
         val mat = Mat(); val gray = Mat(); val keypoints = MatOfKeyPoint(); val descriptors = Mat()
         try {
             Utils.bitmapToMat(small, mat)
             Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGBA2GRAY)
-            orb.detectAndCompute(gray, Mat(), keypoints, descriptors)
-            val sx = bitmap.width.toDouble() / small.width; val sy = bitmap.height.toDouble() / small.height
-            val bearings = keypoints.toArray().map { kp ->
-                val u = kp.pt.x * sx; val v = kp.pt.y * sy
+            detector.detectAndCompute(gray, Mat(), keypoints, descriptors)
+            val allKps = keypoints.toArray()
+            if (allKps.isEmpty() || descriptors.empty()) {
+                return Features(emptyList(), Mat(), Core.mean(gray).`val`[0])
+            }
+            // Spatial Grid Bucketing: seleciona os top keypoints por célula.
+            val grid = config.gridBuckets.coerceAtLeast(1)
+            val perCellCap = max(4, config.maxFeatures / (grid * grid))
+            val buckets = Array(grid * grid) { ArrayList<Int>(perCellCap * 2) }
+            for (idx in allKps.indices) {
+                val kp = allKps[idx]
+                val cx = ((kp.pt.x / small.width) * grid).toInt().coerceIn(0, grid - 1)
+                val cy = ((kp.pt.y / small.height) * grid).toInt().coerceIn(0, grid - 1)
+                buckets[cy * grid + cx].add(idx)
+            }
+            val selected = ArrayList<Int>(min(allKps.size, config.maxFeatures))
+            for (cell in buckets) {
+                if (cell.isEmpty()) continue
+                cell.sortByDescending { allKps[it].response }
+                val take = min(cell.size, perCellCap)
+                for (k in 0 until take) selected.add(cell[k])
+            }
+            if (selected.size > config.maxFeatures) {
+                selected.sortByDescending { allKps[it].response }
+                selected.subList(config.maxFeatures, selected.size).clear()
+            }
+            val filteredDesc = Mat(selected.size, descriptors.cols(), descriptors.type())
+            val sx = bitmap.width.toDouble() / small.width
+            val sy = bitmap.height.toDouble() / small.height
+            val bearings = ArrayList<Vec>(selected.size)
+            for ((outRow, srcRow) in selected.withIndex()) {
+                descriptors.row(srcRow).copyTo(filteredDesc.row(outRow))
+                val kp = allKps[srcRow]
+                val u = kp.pt.x * sx
+                val v = kp.pt.y * sy
                 val x = (u - frame.intrinsics.cx) / frame.intrinsics.fx
                 val y = -(v - frame.intrinsics.cy) / frame.intrinsics.fy
                 // Sphere360's renderer uses the rear-camera optical axis -Z:
-                // u=cx+fx*x/-z and v=cy-fy*y/-z. The reference app uses +Z,
-                // so its bearing sign must not be copied here.
-                Vec(x, y, -1.0).normalized()
+                // u=cx+fx*x/-z and v=cy-fy*y/-z.
+                bearings += Vec(x, y, -1.0).normalized()
             }
-            return Features(bearings, descriptors.clone(), Core.mean(gray).`val`[0])
+            return Features(bearings, filteredDesc, Core.mean(gray).`val`[0])
         } finally {
             bitmap.recycle(); small.recycle(); mat.release(); gray.release(); keypoints.release(); descriptors.release()
         }
@@ -277,19 +342,95 @@ internal class SpherePoseRefiner(
         return u in 0.0..(frame.intrinsics.cx * 2.0) && v in 0.0..(frame.intrinsics.cy * 2.0)
     }
 
+    /**
+     * 2-Point RANSAC em SO(3) usando solução fechada TRIAD (Black, 1964;
+     * Kneip et al., 2012): precisa de apenas 2 correspondências não colineares
+     * por hipótese, reduzindo exponencialmente a chance de contaminar uma
+     * amostra com outliers, seguido de refinamento exato via Jacobi 4×4 (Horn).
+     */
     private fun estimateRotation(from: List<Vec>, to: List<Vec>, seed: Int): Estimate? {
-        if (from.size != to.size || from.size < 3) return null
-        val random = java.util.Random(seed.toLong()); var best: Quaternion? = null; var bestInliers = emptyList<Int>()
+        if (from.size != to.size || from.size < 2) return null
+        val threshRad = Math.toRadians(config.ransacThresholdDegrees)
+        val random = java.util.Random(seed.toLong())
+        var best: Quaternion? = null
+        var bestInliers = emptyList<Int>()
         repeat(240) {
-            val chosen = IntArray(3) { random.nextInt(from.size) }.toSet()
-            if (chosen.size < 3) return@repeat
-            val candidate = wahba(chosen.map { from[it] }, chosen.map { to[it] })
-            val inliers = from.indices.filter { angularResidual(candidate.rotate(from[it]), to[it]) <= Math.toRadians(config.ransacThresholdDegrees) }
-            if (inliers.size > bestInliers.size) { best = candidate; bestInliers = inliers }
+            val i0 = random.nextInt(from.size)
+            var i1 = random.nextInt(from.size - 1)
+            if (i1 >= i0) i1++
+            val a0 = from[i0]; val a1 = from[i1]
+            val b0 = to[i0]; val b1 = to[i1]
+            val dotA = a0.dot(a1).coerceIn(-1.0, 1.0)
+            val dotB = b0.dot(b1).coerceIn(-1.0, 1.0)
+            if (kotlin.math.abs(dotA) > 0.995 || kotlin.math.abs(dotB) > 0.995) return@repeat
+            // Pré-filtro geométrico gratuito: rotações em SO(3) preservam o ângulo entre raios.
+            if (kotlin.math.abs(acos(dotA) - acos(dotB)) > 2.0 * threshRad) return@repeat
+            val candidate = triadRotation(a0, a1, b0, b1) ?: return@repeat
+            val inliers = from.indices.filter { angularResidual(candidate.rotate(from[it]), to[it]) <= threshRad }
+            if (inliers.size > bestInliers.size) {
+                best = candidate
+                bestInliers = inliers
+            }
         }
-        val q = best ?: return null
+        best ?: return null
         if (bestInliers.size < config.minInliers) return null
         return Estimate(wahba(bestInliers.map { from[it] }, bestInliers.map { to[it] }), bestInliers)
+    }
+
+    /** Solução fechada 2-pt TRIAD em SO(3) que mapeia (a0, a1) -> (b0, b1). */
+    private fun triadRotation(a0: Vec, a1: Vec, b0: Vec, b1: Vec): Quaternion? {
+        val e1 = a0.normalized()
+        val e2Raw = e1.cross(a1)
+        val e2Norm = e2Raw.norm()
+        if (e2Norm < 1e-6) return null
+        val e2 = Vec(e2Raw.x / e2Norm, e2Raw.y / e2Norm, e2Raw.z / e2Norm)
+        val e3 = e1.cross(e2)
+
+        val f1 = b0.normalized()
+        val f2Raw = f1.cross(b1)
+        val f2Norm = f2Raw.norm()
+        if (f2Norm < 1e-6) return null
+        val f2 = Vec(f2Raw.x / f2Norm, f2Raw.y / f2Norm, f2Raw.z / f2Norm)
+        val f3 = f1.cross(f2)
+
+        // R = F * E^T
+        val r00 = f1.x * e1.x + f2.x * e2.x + f3.x * e3.x
+        val r01 = f1.x * e1.y + f2.x * e2.y + f3.x * e3.y
+        val r02 = f1.x * e1.z + f2.x * e2.z + f3.x * e3.z
+        val r10 = f1.y * e1.x + f2.y * e2.x + f3.y * e3.x
+        val r11 = f1.y * e1.y + f2.y * e2.y + f3.y * e3.y
+        val r12 = f1.y * e1.z + f2.y * e2.z + f3.y * e3.z
+        val r20 = f1.z * e1.x + f2.z * e2.x + f3.z * e3.x
+        val r21 = f1.z * e1.y + f2.z * e2.y + f3.z * e3.y
+        val r22 = f1.z * e1.z + f2.z * e2.z + f3.z * e3.z
+        return rotationMatrixToQuaternion(r00, r01, r02, r10, r11, r12, r20, r21, r22)
+    }
+
+    /** Conversão exata e numericamente estável (Shepperd) de SO(3) para quatérnio Hamilton wxyz. */
+    private fun rotationMatrixToQuaternion(
+        r00: Double, r01: Double, r02: Double,
+        r10: Double, r11: Double, r12: Double,
+        r20: Double, r21: Double, r22: Double,
+    ): Quaternion {
+        val trace = r00 + r11 + r22
+        return when {
+            trace > 0.0 -> {
+                val s = 2.0 * sqrt(1.0 + trace)
+                Quaternion(0.25 * s, (r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s).normalized()
+            }
+            r00 > r11 && r00 > r22 -> {
+                val s = 2.0 * sqrt(max(1e-12, 1.0 + r00 - r11 - r22))
+                Quaternion((r21 - r12) / s, 0.25 * s, (r01 + r10) / s, (r02 + r20) / s).normalized()
+            }
+            r11 > r22 -> {
+                val s = 2.0 * sqrt(max(1e-12, 1.0 + r11 - r00 - r22))
+                Quaternion((r02 - r20) / s, (r01 + r10) / s, 0.25 * s, (r12 + r21) / s).normalized()
+            }
+            else -> {
+                val s = 2.0 * sqrt(max(1e-12, 1.0 + r22 - r00 - r11))
+                Quaternion((r10 - r01) / s, (r02 + r20) / s, (r12 + r21) / s, 0.25 * s).normalized()
+            }
+        }
     }
 
     /**
@@ -395,24 +536,42 @@ internal class SpherePoseRefiner(
     }
 
     /**
-     * Bundle Adjustment global de rotações em SO(3) (Brown & Lowe, 2007;
-     * Szeliski, 2006): minimiza a soma robusta de Huber sobre o erro de raio
-     * unitário r = R_i a - R_j b com Levenberg-Marquardt e solver exato de
-     * Cholesky, ancorando o menor índice de cada componente conectado.
+     * Reprojeta um raio unitário para uma distância focal reescalada por
+     * `focalScale` (f' = f * focalScale). Como x_n = (u - cx) / f, escalar f
+     * por `focalScale` divide os componentes transversais (x, y) por `focalScale`.
      */
-    private fun bundleAdjust(
+    private fun scaleBearing(v: Vec, focalScale: Double): Vec {
+        if (kotlin.math.abs(focalScale - 1.0) < 1e-12) return v
+        return Vec(v.x / focalScale, v.y / focalScale, v.z).normalized()
+    }
+
+    /** Derivada exata ∂d/∂s de `scaleBearing(v, exp(s))` avaliada no raio unitário atual `d`. */
+    private fun dBearingDLogFocal(d: Vec): Vec {
+        val dz2 = d.z * d.z
+        val xy2 = d.x * d.x + d.y * d.y
+        return Vec(-d.x * dz2, -d.y * dz2, d.z * xy2)
+    }
+
+    /**
+     * Bundle Adjustment global conjunto em SO(3) × R_+ (Brown & Lowe, IJCV 2007;
+     * Szeliski, 2006): otimiza simultaneamente as rotações R_i de todas as câmeras
+     * e o fator de escala focal compartilhado f' = f * exp(s) via Levenberg-Marquardt
+     * com perda robusta de Huber e solver exato de Cholesky.
+     */
+    private fun bundleAdjustJoint(
         original: List<Quaternion>,
         initial: List<Quaternion>,
         observations: List<Observation>,
-        maxIterations: Int = 20,
+        optimizeFocal: Boolean = true,
+        maxIterations: Int = 24,
         huberDelta: Double = 0.015,
         gravityPriorWeight: Double = 0.25,
         yawPriorWeight: Double = 0.02,
-    ): List<Quaternion> {
+        focalPriorWeight: Double = 2.0,
+    ): Pair<List<Quaternion>, Double> {
         val n = original.size
-        if (n < 2 || observations.isEmpty()) return initial.map { it.normalized() }
+        if (n < 2 || observations.isEmpty()) return initial.map { it.normalized() } to 1.0
 
-        // Identifica componentes conectados pelas observações visuais.
         val parent = IntArray(n) { it }
         fun find(x: Int): Int {
             var r = x
@@ -429,8 +588,7 @@ internal class SpherePoseRefiner(
         }
 
         // Conecta frames sem textura (ex.: teto liso, degree == 0) ou componentes
-        // desconexos usando fatores relativos fracos do IMU (ΔR_imu = R_j^T R_i),
-        // evitando rasgos geométricos entre frames otimizados e não otimizados.
+        // desconexos usando fatores relativos fracos do IMU (ΔR_imu = R_j^T R_i).
         val allObservations = ArrayList<Observation>(observations.size + n * 2)
         allObservations.addAll(observations)
         val imuBasis = arrayOf(Vec(0.0, 0.0, -1.0), Vec(0.0, 1.0, 0.0))
@@ -441,7 +599,7 @@ internal class SpherePoseRefiner(
                 val rel = original[i].conjugate().multiply(original[i - 1])
                 for (a in imuBasis) {
                     val b = rel.rotate(a)
-                    allObservations += Observation(i - 1, i, a, b, imuBridgeWeight)
+                    allObservations += Observation(i - 1, i, a, b, imuBridgeWeight, isVisual = false)
                 }
                 degree[i - 1]++; degree[i]++
                 if (ra < rb) parent[rb] = ra else parent[ra] = rb
@@ -451,23 +609,26 @@ internal class SpherePoseRefiner(
         val anchors = BooleanArray(n)
         for (i in 0 until n) anchors[find(i)] = true
 
-        // Mapeia cada frame livre para índice 0..(numFree-1) no vetor de estado 3*numFree.
         val varIdx = IntArray(n) { -1 }
         var numFree = 0
         for (i in 0 until n) {
             if (!anchors[i] && degree[i] > 0) varIdx[i] = numFree++
         }
-        if (numFree == 0) return initial.map { it.normalized() }
-        val dim = numFree * 3
+        if (numFree == 0) return initial.map { it.normalized() } to 1.0
+        val focalIdx = if (optimizeFocal) numFree * 3 else -1
+        val dim = numFree * 3 + if (optimizeFocal) 1 else 0
 
         fun huberCost(e: Double): Double =
             if (e <= huberDelta) 0.5 * e * e else huberDelta * (e - 0.5 * huberDelta)
 
-        fun totalCost(poses: List<Quaternion>): Double {
+        fun totalCost(poses: List<Quaternion>, logFocal: Double): Double {
+            val fScale = exp(logFocal)
             var cost = 0.0
             for (obs in allObservations) {
-                val u = poses[obs.from].rotate(obs.fromBearing)
-                val v = poses[obs.to].rotate(obs.toBearing)
+                val a = if (obs.isVisual) scaleBearing(obs.fromBearing, fScale) else obs.fromBearing
+                val b = if (obs.isVisual) scaleBearing(obs.toBearing, fScale) else obs.toBearing
+                val u = poses[obs.from].rotate(a)
+                val v = poses[obs.to].rotate(b)
                 val rx = u.x - v.x; val ry = u.y - v.y; val rz = u.z - v.z
                 cost += obs.weight * huberCost(sqrt(rx * rx + ry * ry + rz * rz))
             }
@@ -478,20 +639,21 @@ internal class SpherePoseRefiner(
                     cost += 0.5 * (gravityPriorWeight * (p.x * p.x + p.y * p.y) + yawPriorWeight * p.z * p.z)
                 }
             }
+            if (focalIdx >= 0 && focalPriorWeight > 0.0) {
+                cost += 0.5 * focalPriorWeight * logFocal * logFocal
+            }
             return cost
         }
 
         val current = initial.map { it.normalized() }.toMutableList()
-        var currentCost = totalCost(current)
+        var currentLogFocal = 0.0
+        var currentCost = totalCost(current, currentLogFocal)
         var lambda = 1e-3
 
         val hMat = Array(dim) { DoubleArray(dim) }
         val gVec = DoubleArray(dim)
 
-        // Adiciona bloco 3x3: A^T * B * w em hMat[rowBase..+2][colBase..+2] onde
-        // skew(a) = [[0, -az, ay], [az, 0, -ax], [-ay, ax, 0]].
         fun addJtJ(baseR: Int, baseC: Int, a: Vec, b: Vec, w: Double) {
-            // (-skew(a))^T * (-skew(b)) = skew(a)^T * skew(b) = (a.b)I - b*a^T
             val dot = a.x * b.x + a.y * b.y + a.z * b.z
             hMat[baseR][baseC] += w * (dot - b.x * a.x)
             hMat[baseR][baseC + 1] += w * (-b.x * a.y)
@@ -509,24 +671,25 @@ internal class SpherePoseRefiner(
                 hMat[r].fill(0.0)
                 gVec[r] = 0.0
             }
+            val fScale = exp(currentLogFocal)
 
             for (obs in allObservations) {
                 val vi = varIdx[obs.from]
                 val vj = varIdx[obs.to]
-                if (vi < 0 && vj < 0) continue
+                val useFocal = focalIdx >= 0 && obs.isVisual
+                if (vi < 0 && vj < 0 && !useFocal) continue
 
-                val u = current[obs.from].rotate(obs.fromBearing)
-                val v = current[obs.to].rotate(obs.toBearing)
+                val a = if (useFocal) scaleBearing(obs.fromBearing, fScale) else obs.fromBearing
+                val b = if (useFocal) scaleBearing(obs.toBearing, fScale) else obs.toBearing
+                val u = current[obs.from].rotate(a)
+                val v = current[obs.to].rotate(b)
                 val rx = u.x - v.x; val ry = u.y - v.y; val rz = u.z - v.z
                 val err = sqrt(rx * rx + ry * ry + rz * rz)
                 val w = obs.weight * if (err <= huberDelta) 1.0 else huberDelta / err
 
-                // r = u - v; J_i = -skew(u), J_j = +skew(v)
-                // (-J_i^T r) = (skew(u)^T r) = (r x u); note: skew(u)^T r = -u x r = r x u
                 if (vi >= 0) {
                     val bi = vi * 3
                     addJtJ(bi, bi, u, u, w)
-                    // -J_i^T r = +skew(u)^T r = - (u x r) = r x u
                     gVec[bi] += w * (ry * u.z - rz * u.y)
                     gVec[bi + 1] += w * (rz * u.x - rx * u.z)
                     gVec[bi + 2] += w * (rx * u.y - ry * u.x)
@@ -534,7 +697,6 @@ internal class SpherePoseRefiner(
                 if (vj >= 0) {
                     val bj = vj * 3
                     addJtJ(bj, bj, v, v, w)
-                    // -J_j^T r = -skew(v)^T r = v x r
                     gVec[bj] += w * (v.y * rz - v.z * ry)
                     gVec[bj + 1] += w * (v.z * rx - v.x * rz)
                     gVec[bj + 2] += w * (v.x * ry - v.y * rx)
@@ -542,9 +704,35 @@ internal class SpherePoseRefiner(
                 if (vi >= 0 && vj >= 0) {
                     val bi = vi * 3
                     val bj = vj * 3
-                    // J_i^T J_j = (-skew(u))^T (skew(v)) = -(skew(u)^T skew(v))
                     addJtJ(bi, bj, u, v, -w)
                     addJtJ(bj, bi, v, u, -w)
+                }
+                if (useFocal) {
+                    val duDs = current[obs.from].rotate(dBearingDLogFocal(a))
+                    val dvDs = current[obs.to].rotate(dBearingDLogFocal(b))
+                    val jf = Vec(duDs.x - dvDs.x, duDs.y - dvDs.y, duDs.z - dvDs.z)
+                    hMat[focalIdx][focalIdx] += w * jf.dot(jf)
+                    gVec[focalIdx] -= w * (jf.x * rx + jf.y * ry + jf.z * rz)
+                    if (vi >= 0) {
+                        val bi = vi * 3
+                        val his = u.cross(jf)
+                        hMat[bi][focalIdx] += w * his.x
+                        hMat[bi + 1][focalIdx] += w * his.y
+                        hMat[bi + 2][focalIdx] += w * his.z
+                        hMat[focalIdx][bi] += w * his.x
+                        hMat[focalIdx][bi + 1] += w * his.y
+                        hMat[focalIdx][bi + 2] += w * his.z
+                    }
+                    if (vj >= 0) {
+                        val bj = vj * 3
+                        val hjs = jf.cross(v)
+                        hMat[bj][focalIdx] += w * hjs.x
+                        hMat[bj + 1][focalIdx] += w * hjs.y
+                        hMat[bj + 2][focalIdx] += w * hjs.z
+                        hMat[focalIdx][bj] += w * hjs.x
+                        hMat[focalIdx][bj + 1] += w * hjs.y
+                        hMat[focalIdx][bj + 2] += w * hjs.z
+                    }
                 }
             }
 
@@ -554,10 +742,6 @@ internal class SpherePoseRefiner(
                     if (vi < 0) continue
                     val b = vi * 3
                     val p = logRotation(current[i].multiply(original[i].conjugate()))
-                    // Prior anisotrópico: o acelerômetro mede a gravidade (eixos X/Y
-                    // do mundo = pitch/roll) com alta precisão, evitando que paralaxe
-                    // de paredes próximas entorte verticais; o eixo Z (yaw) permanece
-                    // mais livre para corrigir deriva do giroscópio e fechar o loop 360°.
                     hMat[b][b] += gravityPriorWeight
                     hMat[b + 1][b + 1] += gravityPriorWeight
                     hMat[b + 2][b + 2] += yawPriorWeight
@@ -565,6 +749,10 @@ internal class SpherePoseRefiner(
                     gVec[b + 1] -= gravityPriorWeight * p.y
                     gVec[b + 2] -= yawPriorWeight * p.z
                 }
+            }
+            if (focalIdx >= 0 && focalPriorWeight > 0.0) {
+                hMat[focalIdx][focalIdx] += focalPriorWeight
+                gVec[focalIdx] -= focalPriorWeight * currentLogFocal
             }
 
             var accepted = false
@@ -589,9 +777,15 @@ internal class SpherePoseRefiner(
                     val delta = expRotation(step[b], step[b + 1], step[b + 2])
                     candidate[i] = delta.multiply(current[i])
                 }
-                val candCost = totalCost(candidate)
+                val candLogFocal = if (focalIdx >= 0) {
+                    (currentLogFocal + step[focalIdx]).coerceIn(-0.15, 0.15)
+                } else {
+                    0.0
+                }
+                val candCost = totalCost(candidate, candLogFocal)
                 if (candCost < currentCost) {
                     for (i in 0 until n) current[i] = candidate[i]
+                    currentLogFocal = candLogFocal
                     currentCost = candCost
                     lambda = max(lambda / 3.0, 1e-7)
                     accepted = true
@@ -602,7 +796,45 @@ internal class SpherePoseRefiner(
             }
             if (!accepted || maxStep < 1e-6) break
         }
-        return current.map { it.normalized() }
+        return current.map { it.normalized() } to exp(currentLogFocal)
+    }
+
+    /**
+     * Nivelamento global do horizonte (*Automatic Straightening*, Brown & Lowe
+     * 2007, Sec. 5): calcula o consenso do vetor gravidade de todos os frames
+     * no referencial otimizado e aplica uma única rotação rígida global para
+     * alinhar o eixo vertical do panorama com +Z, eliminando inclinação em onda
+     * causada por ruído de pitch/roll no frame âncora.
+     */
+    private fun straightenHorizon(
+        original: List<Quaternion>,
+        poses: List<Quaternion>,
+    ): List<Quaternion> {
+        if (original.size != poses.size || poses.isEmpty()) return poses
+        val up = Vec(0.0, 0.0, 1.0)
+        var sx = 0.0
+        var sy = 0.0
+        var sz = 0.0
+        for (i in poses.indices) {
+            val gCam = original[i].conjugate().rotate(up)
+            val gWorld = poses[i].rotate(gCam)
+            sx += gWorld.x
+            sy += gWorld.y
+            sz += gWorld.z
+        }
+        val norm = sqrt(sx * sx + sy * sy + sz * sz)
+        if (norm < 1e-6) return poses
+        val gMean = Vec(sx / norm, sy / norm, sz / norm)
+        val axis = gMean.cross(up)
+        val sinA = axis.norm()
+        val cosA = gMean.dot(up).coerceIn(-1.0, 1.0)
+        val tiltRad = kotlin.math.atan2(sinA, cosA)
+        if (tiltRad < 1e-6 || tiltRad > Math.toRadians(12.0)) return poses
+        val ax = axis.x / sinA
+        val ay = axis.y / sinA
+        val az = axis.z / sinA
+        val qLevel = expRotation(ax * tiltRad, ay * tiltRad, az * tiltRad)
+        return poses.map { qLevel.multiply(it).normalized() }
     }
 
     private fun expRotation(wx: Double, wy: Double, wz: Double): Quaternion {
@@ -663,8 +895,10 @@ internal class SpherePoseRefiner(
     private fun normalize(v: DoubleArray): DoubleArray { val n = sqrt(v.sumOf { it * it }); return v.map { it / n }.toDoubleArray() }
 
     internal data class Vec(val x: Double, val y: Double, val z: Double) {
-        fun normalized(): Vec { val n = sqrt(x*x+y*y+z*z); return Vec(x/n,y/n,z/n) }
-        fun dot(o: Vec) = x*o.x+y*o.y+z*o.z
+        fun norm(): Double = sqrt(x * x + y * y + z * z)
+        fun normalized(): Vec { val n = norm(); return Vec(x / n, y / n, z / n) }
+        fun dot(o: Vec) = x * o.x + y * o.y + z * o.z
+        fun cross(o: Vec) = Vec(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x)
     }
 
     internal data class Quaternion(val w: Double, val x: Double, val y: Double, val z: Double) {

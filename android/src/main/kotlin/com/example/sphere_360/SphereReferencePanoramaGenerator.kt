@@ -25,7 +25,7 @@ import kotlin.math.sqrt
  * adaptativa com wrap horizontal -> JPEG + GPano.
  */
 internal class SphereReferencePanoramaGenerator {
-    data class Frame(val path: File, var quaternion: Quaternion, val k: K)
+    data class Frame(val path: File, var quaternion: Quaternion, var k: K)
     data class K(val fx: Double, val fy: Double, val cx: Double, val cy: Double)
     data class LowProjection(
         val pixels: IntArray,
@@ -70,27 +70,28 @@ internal class SphereReferencePanoramaGenerator {
         }
         val poseResult = SpherePoseRefiner().refine(poseInputs, refinementMode)
         if (poseResult.status == "SUCCESS") {
+            val fScale = poseResult.focalScale
             frames.forEachIndexed { index, frame ->
                 val q = poseResult.quaternions[index]
                 frame.quaternion = Quaternion(q.w, q.x, q.y, q.z)
+                if (abs(fScale - 1.0) > 1e-4) {
+                    frame.k = K(frame.k.fx * fScale, frame.k.fy * fScale, frame.k.cx, frame.k.cy)
+                }
             }
         }
 
         val useCompactLow = frames.size > 20
         val lowW = if (useCompactLow) 512 else 1024
         val lowH = if (useCompactLow) 256 else 512
-        val lowStage = computeSeamLabelsGainsAndMultiBand(frames, lowW, lowH)
+        val seamRadius = if (useCompactLow) 3 else 6
+        val lowStage = computeSeamLabelsGainsAndMultiBand(frames, lowW, lowH, seamRadius)
         val labels = lowStage.labels
         val gains = lowStage.gains
         val vignette = lowStage.vignette
+        val seamBand = lowStage.seamBand
+        val seamFlow = lowStage.seamFlow
         val width = 4096
         val height = 2048
-        val seamBand = computeSeamBand(
-            labels,
-            lowW,
-            lowH,
-            radius = if (useCompactLow) 3 else 6,
-        )
         val feathered = composeHigh(
             frames,
             labels,
@@ -101,6 +102,7 @@ internal class SphereReferencePanoramaGenerator {
             lowW,
             lowH,
             seamBand = seamBand,
+            seamFlow = seamFlow,
             multiBandLow = lowStage.multiBandLow,
         )
         val microHolesFilled = SphereMultiBandBlender.fillMicroHoles(
@@ -127,9 +129,9 @@ internal class SphereReferencePanoramaGenerator {
         val report = JSONObject()
             .put("method", "codigo_algoritmo_sphere360_reference")
             .put("requestedComposition", requested)
-            .put("executedComposition", "GRAPHCUT_SEAM_VIGNETTE_MULTIBAND_RGB_LINEAR_4K")
+            .put("executedComposition", "GRAPHCUT_FLOW_VIGNETTE_MULTIBAND_RGB_LINEAR_4K")
             .put("algorithmSource", "codigo_algoritmo_sphere360/pipeline_panorama_360_kotlin_referencia.py")
-            .put("pdiSource", "graphcut_vignette_multiband_laplacian_4k")
+            .put("pdiSource", "graphcut_dis_flow_vignette_multiband_laplacian_4k")
             .put("fallbackUsed", false)
             .put("photosProcessed", frames.size)
             .put("width", width).put("height", height)
@@ -139,6 +141,8 @@ internal class SphereReferencePanoramaGenerator {
             .put("exposureGains", gains.map { it.g })
             .put("vignetteC1", vignette.c1)
             .put("vignetteC2", vignette.c2)
+            .put("seamFlowApplied", seamFlow != null && seamFlow.activePixels > 0)
+            .put("seamFlowActivePixels", seamFlow?.activePixels ?: 0)
             .put("microHolesFilled", microHolesFilled)
             .put("nadirPatchApplied", nadirPatch.applied)
             .put("nadirPatchDegrees", nadirPatch.patchDegrees)
@@ -160,6 +164,8 @@ internal class SphereReferencePanoramaGenerator {
         val labels: IntArray,
         val gains: List<RgbGain>,
         val vignette: SphereVignetteCalibrator.VignetteModel,
+        val seamBand: SeamBand,
+        val seamFlow: SphereSeamFlowAligner.FlowField?,
         val multiBandLow: Triple<FloatArray, FloatArray, FloatArray>,
     )
 
@@ -167,17 +173,21 @@ internal class SphereReferencePanoramaGenerator {
      * Mantém as projeções em baixa resolução isoladas neste escopo para que a
      * memória seja liberada pelo GC antes de alocar o buffer 4K em composeHigh().
      * Calcula Graph-Cut seam labels, ganhos globais RGB, vinheta radial conjunta
-     * (Goldman 2010) e pirâmide Multi-Band de 5 níveis com contorno esférico.
+     * (Goldman 2010), fluxo elástico DIS na faixa de emenda (Kroeger et al. 2016)
+     * e pirâmide Multi-Band de 5 níveis com contorno esférico.
      */
     private fun computeSeamLabelsGainsAndMultiBand(
         frames: List<Frame>,
         lowW: Int,
         lowH: Int,
+        seamRadius: Int,
     ): LowStageResult {
         val low = frames.map { project(it, lowW, lowH) }
         val labels = seamLabels(low, lowW, lowH)
         val gains = exposureGainsRgb(low, frames.size)
         val vignette = estimateRadialVignette(low, gains)
+        val seamBand = computeSeamBand(labels, lowW, lowH, radius = seamRadius)
+        val seamFlow = estimateSeamFlow(low, labels, seamBand, gains, lowW, lowH)
 
         val blender = SphereMultiBandBlender(lowW, lowH, levels = 5)
         val n = lowW * lowH
@@ -209,7 +219,35 @@ internal class SphereReferencePanoramaGenerator {
             blender.feed(linR, linG, linB, proj.valid, seamW)
         }
         val multiBandLow = blender.blend()
-        return LowStageResult(labels, gains, vignette, multiBandLow)
+        return LowStageResult(labels, gains, vignette, seamBand, seamFlow, multiBandLow)
+    }
+
+    private fun estimateSeamFlow(
+        low: List<LowProjection>,
+        labels: IntArray,
+        seamBand: SeamBand,
+        gains: List<RgbGain>,
+        lowW: Int,
+        lowH: Int,
+    ): SphereSeamFlowAligner.FlowField? {
+        val n = lowW * lowH
+        val primaryLuma = ByteArray(n)
+        val secondaryLuma = ByteArray(n)
+        val inBand = BooleanArray(n)
+        for (p in 0 until n) {
+            val owner = labels[p]
+            if (owner !in low.indices || !low[owner].valid[p]) continue
+            val pLuma = (luminance(low[owner].pixels[p]) * gains[owner].g).toInt().coerceIn(0, 255).toByte()
+            primaryLuma[p] = pLuma
+            val neigh = seamBand.neighborLabel[p]
+            if (seamBand.neighborWeight[p] > 0f && neigh in low.indices && low[neigh].valid[p]) {
+                secondaryLuma[p] = (luminance(low[neigh].pixels[p]) * gains[neigh].g).toInt().coerceIn(0, 255).toByte()
+                inBand[p] = true
+            } else {
+                secondaryLuma[p] = pLuma
+            }
+        }
+        return SphereSeamFlowAligner.estimate(primaryLuma, secondaryLuma, inBand, lowW, lowH)
     }
 
     private fun estimateRadialVignette(
@@ -266,8 +304,9 @@ internal class SphereReferencePanoramaGenerator {
             .put("processing_time_ms", result.elapsedMs)
             .put("fallback_reason", result.fallbackReason ?: JSONObject.NULL)
             .put("matching_strategy", result.strategy)
-            .put("optimization_strategy", "weighted_rotation_graph_gauss_seidel_sensor_regularization")
-            .put("rejection_criteria", "ratio_test,min_matches,min_inliers,RANSAC_angular_threshold,sensor_deviation_limit,max_correction_limit")
+            .put("focal_scale", result.focalScale)
+            .put("optimization_strategy", "joint_lm_huber_rotation_focal_ba_horizon_leveling")
+            .put("rejection_criteria", "ratio_test,min_matches,min_inliers,brown_lowe_probabilistic_filter,2pt_RANSAC_angular_threshold,sensor_deviation_limit,max_correction_limit")
             .put("frames", result.frameReports.map { report ->
                 mapOf(
                     "index" to report.index,
@@ -758,6 +797,7 @@ internal class SphereReferencePanoramaGenerator {
         lowW: Int,
         lowH: Int,
         seamBand: SeamBand?,
+        seamFlow: SphereSeamFlowAligner.FlowField? = null,
         multiBandLow: Triple<FloatArray, FloatArray, FloatArray>? = null,
     ): Composed {
         val out = IntArray(width * height)
@@ -812,16 +852,33 @@ internal class SphereReferencePanoramaGenerator {
             }
         }
         if (seamBand != null && secondary != null && secondaryValid != null) {
+            val scaleX = width.toFloat() / lowW.toFloat()
+            val scaleY = height.toFloat() / lowH.toFloat()
             for (y in 0 until height) {
                 val lowRow = min(lowH - 1, y * lowH / height) * lowW
                 val outRow = y * width
                 for (x in 0 until width) {
                     val p = outRow + x
                     if (!covered[p] || !secondaryValid[p]) continue
-                    val w = seamBand.neighborWeight[lowRow + min(lowW - 1, x * lowW / width)]
+                    val lp = lowRow + min(lowW - 1, x * lowW / width)
+                    val w = seamBand.neighborWeight[lp]
                     if (w <= 0f) continue
                     val a = out[p]
-                    val b = secondary[p]
+                    val b = if (seamFlow != null) {
+                        SphereSeamFlowAligner.sampleWarpedSecondary(
+                            secondary = secondary,
+                            secondaryValid = secondaryValid,
+                            width = width,
+                            height = height,
+                            x = x,
+                            y = y,
+                            dxHigh = seamFlow.dx[lp] * scaleX,
+                            dyHigh = seamFlow.dy[lp] * scaleY,
+                            fallbackColor = secondary[p],
+                        )
+                    } else {
+                        secondary[p]
+                    }
                     // Color-gated feathering: blend smoothly across matching surfaces
                     // (floor, walls, ceiling), but suppress transparency where parallax
                     // causes strong disagreement (monitors, keyboards, people) to avoid ghosting.
