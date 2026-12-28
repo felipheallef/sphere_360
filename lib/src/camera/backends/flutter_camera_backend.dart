@@ -3,6 +3,7 @@
 // ignore_for_file: prefer_initializing_formals
 
 import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../../../features/capture/controllers/spatial_capture_controller.dart';
@@ -66,6 +67,13 @@ class FlutterCameraBackend implements SphereCameraBackend {
 
     try {
       await controller.initialize();
+      try {
+        // Mantém a orientação EXIF fixa em retrato para coincidir com o
+        // referencial natural fixo do quaternion emitido pelo sensor.
+        await controller.lockCaptureOrientation(DeviceOrientation.portraitUp);
+      } catch (_) {
+        // Alguns dispositivos/emuladores não suportam lockCaptureOrientation.
+      }
       _description = description;
       _controller = controller;
       _opticalLockAttempted = false;

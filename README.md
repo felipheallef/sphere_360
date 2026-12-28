@@ -1,32 +1,29 @@
-# Sphere360 — Pipeline de Captura Espacial 360° e Exportação Equiretangular 2K com IA
+# Sphere360 — Plugin Flutter de Captura Espacial 360° e Stitching Nativo 4K (C++17 Zero-OpenCV)
 
-Plugin **Flutter** para captura espacial guiada em **360° × 180°** em smartphones com sensores IMU (inspirado no fluxo **Teleport 360**). O motor guia o usuário por pontos em uma esfera virtual, dispara capturas automáticas com trava de exposição/foco e controle de estabilidade, registra os metadados de pose de cada quadro e exporta panoramas equiretangulares **2:1 em 2K (`2048×1024`)**.
+Plugin **Flutter** para captura guiada em **360° × 180°** com sensores IMU, preview esférico incremental em GPU, costura (*stitching*) nativa **4K (`4096×2048`)** em **C++17 compartilhado** (Android JNI + iOS SwiftPM/CocoaPods, **sem OpenCV**), visualizador 360° em `FragmentShader` e gerenciamento completo de armazenamento de sessões.
 
-## Destaques da arquitetura
+O plugin também inclui um pipeline modular em **Dart / `Isolate`** (`lib/core/` e `lib/features/`) para captura por grade esférica, costura local/remota 2K (`2048×1024`), extração/reintegração retilínea para backends externos de edição por IA e visualização alternativa via `panorama_viewer`.
 
-* **Captura espacial guiada:** rastreamento por quaternions, malha de alvos e auto-disparo anti-tremor.
-* **Costura (*stitching*):** processamento local em `Isolate` (ex.: `opencv_dart`) ou delegação remota via backend.
-* **Edição com IA:** *inpainting*/edição seletiva em recortes retilíneos desacoplados da esfera.
-* **Visualização 3D:** navegação interativa respeitando o teto seguro de textura **2K (`2048×1024`)**.
+## Destaques da Arquitetura
+
+* **Núcleo Nativo C++17 Zero-OpenCV (`sphere_core`):** 100% de paridade entre **Android (JNI/CMake)** e **iOS (SwiftPM/CocoaPods)** com binário `< 300 KB` (substituindo o AAR OpenCV de ~15–55 MB).
+* **Pipeline Fotogramétrico 4K GPano:** extração **FAST-9 + Harris + rBRIEF**, **2-Point TRIAD RANSAC em SO(3)**, **Joint Bundle Adjustment** (LM-Huber + prior gravitacional + escala focal + *horizon leveling*), distorção **Brown-Conrady**, **Graph-Cut α-expansion**, vinheta radial **Goldman IRLS**, **Multi-Band Blending Esférico 5 níveis** com **Normalized Convolution**, **PyrLK Optical Flow** na emenda, preenchimento de micro-buracos e **Nadir Patcher Gnomônico**.
+* **Preview Incremental 2K em Tempo Real:** `SphereIncrementalAtlas` (`2048×1024`) com amostragem bilinear e reuso de `FragmentShader`.
+* **Visualizador 360° GPU Nativo (`SpherePanoramaViewer`):** projeção perspectiva gnomônica via `shaders/sphere_viewer.frag` alinhada ao padrão GPano, suporte a texturas **4K** sem vazamento de VRAM, fallback 2D automático — além de `EquirectangularPanoramaViewer` como alternativa com giroscópio e teto 2K.
+* **Gerenciamento de Armazenamento & Higiene de Disco:** limpeza automática do cache temporário da câmera após persistência em `Isolate`, API de detalhamento por sessão (`getSessionStorageInfo` / `listSessionStorageInfo` / `deleteRawFrames`) e tela reutilizável `SphereStorageManagementScreen`.
+* **Plugin Desacoplado para Produção:** `SphereLogger.configure(...)` sem dependência obrigatória de `talker_flutter`, leitor JPEG SOF próprio (sem `image_size_getter`), canal de progresso unificado (`sphere_360/progress`) em Android e iOS, proteção R8 (`android/consumer-rules.pro`), `PrivacyInfo.xcprivacy` no iOS e `.pubignore`.
 
 ---
 
 ## 1. Visão Geral & Objetivos
 
-Capturar ambientes reais em 360° diretamente em smartphones apresenta quatro desafios críticos de engenharia:
+Capturar e montar panoramas 360° reais diretamente em smartphones exige resolver cinco desafios críticos de engenharia:
 
-1. **Travamento da UI (*capture stutter*)**: chamadas síncronas de `takePicture()`, cópia/recodificação de JPEG e serialização de JSON na *main isolate* congelam o preview da câmera, atrasam a leitura do giroscópio e causam saltos visuais no HUD.
-2. **Singularidade de ângulos de Euler (*gimbal lock*)**: rastrear a orientação da câmera usando apenas `yaw/pitch/roll` gera instabilidade severa no zênite (`+90°`) e no nadir (`-90°`), dificultando a captura de teto e chão.
-3. **Variação fotométrica e de foco entre quadros**: sem travar exposição e foco após o primeiro disparo, o céu, janelas e paredes mudam de luminância e nitidez entre frames adjacentes, criando costuras visíveis.
-4. **Distorção de IA em projeção equiretangular**: aplicar modelos generativos diretamente sobre toda a imagem 2:1 distorce os polos e tende a quebrar a continuidade horizontal entre as bordas `u = 0` e `u = W`.
-
-### Objetivos do Pipeline
-- **Captura fluida a 60 FPS no HUD**: `CustomPainter` dirigido por `ValueListenable` e persistência de frames + `session_metadata.json` em `Isolate` dedicado (`CapturePersistenceIsolate`).
-- **Precisão espacial livre de *gimbal lock***: fusão IMU em quaternions unitários `(x, y, z, w)` via `Rotation Vector` nativo (Android/iOS) com fallback automático para `dchs_motion_sensors`, e cálculo angular por produto escalar 3D (`vector_math`).
-- **Auto-shutter rigoroso**: disparo automático apenas quando o erro angular `α < 2,5°` **e** a velocidade angular está abaixo do limiar de estabilidade.
-- **Consistência óptica**: seleção da lente traseira mais aberta (*ultra-wide*) exposta pelo plugin e trava segura de `ExposureMode.locked` + `FocusMode.locked` após o 1º disparo.
-- **Processamento híbrido 2K (`2048×1024`)**: suporte a costura local em `Isolate` (com delegate opcional para `opencv_dart` e projetor esférico nativo em Dart) e upload multipart (`frames` + `session_metadata.json`) para backend remoto.
-- **Edição por IA desacoplada**: extração de viewports retilíneos ou faces de cubemap, edição por IA sem distorção esférica e *blend-back* com suavização (*feathering*) na esfera 2:1.
+1. **Travamento da UI (*capture stutter*) e acúmulo de cache:** cópias/escritas síncronas na *main isolate* travam o preview e o giroscópio, enquanto arquivos temporários da câmera podem duplicar o uso de disco. O plugin usa `CapturePersistenceIsolate` com escrita atômica (`.tmp` → `rename`) e limpeza automática do arquivo temporário de origem (`deleteSource: true`).
+2. **Singularidade de ângulos de Euler (*gimbal lock*):** toda a orientação em tempo real opera em quaternions unitários `(x, y, z, w)` via `Rotation Vector` nativo (Android/iOS), com produto escalar 3D invariante nos polos (`+90°` / `-90°`).
+3. **Variação fotométrica, vinheta, paralaxe e distorção de lente:** além da trava de AE/AF após o 1º disparo e orientação EXIF travada em retrato (`lockCaptureOrientation`), o motor nativo corrige distorção radial/tangencial **Brown-Conrady**, calibra vinheta radial (**Goldman IRLS**), alinha poses em **SO(3) × ℝ₊** com *gravity prior*, escolhe emendas ótimas via **Graph-Cut α-expansion**, alinha paralaxe local com **PyrLK** e combina frequências com **Multi-Band Blending (Normalized Convolution)**.
+4. **Peso de binário e acoplamento em apps hospedeiros:** a substituição do OpenCV por C++17 puro reduziu o binário nativo Android em ~95%, enquanto a remoção de `talker_flutter` e `image_size_getter` evita conflitos de versão no app hospedeiro.
+5. **Gestão de memória GPU e armazenamento em disco:** o visualizador GPU gerencia explicitamente `ImageInfo` e `FragmentShader` (evitando vazamentos de ~33,5 MB de VRAM por textura 4K), e a API de armazenamento permite apagar frames crus mantendo `panorama.jpg`, `session.json` e `session_metadata.json` intactos.
 
 ---
 
@@ -36,200 +33,257 @@ Capturar ambientes reais em 360° diretamente em smartphones apresenta quatro de
 
 ```mermaid
 flowchart TD
-    A["Sensores IMU (Rotation Vector + Gyro / dchs_motion_sensors)"] --> B["ImuSensorFusionService (Quaternions Unitários + Velocidade Angular)"]
-    B --> C["SpatialCaptureController (SphericalGrid 0°, ±45°, ±90° + AutoShutter α < 2,5°)"]
-    C --> D["SpatialHudPainter (CustomPainter 60 FPS via ValueListenable)"]
-    C --> E["Câmera Mais Aberta (FlutterCameraBackend / Camera2 + Trava AE/AF após Foto #1)"]
-    E --> F["CapturePersistenceIsolate (Cópia/JPEG + session_metadata.json atômico)"]
-    F --> G{"Modo de Stitching"}
-    G -->|Local em Isolate| H["ProcessingIsolate (opencv_dart opcional ou Projetor Esférico 2:1)"]
-    G -->|Backend Remoto| I["EquirectangularStitchingService (Upload Multipart frames + session_metadata.json)"]
-    H --> J["Panorama Equiretangular 2K (2048×1024)"]
-    I --> J
-    J --> K["RectilinearAiEditService (Extração Retilínea / Cubemap -> IA -> Blend-Back 2:1)"]
-    K --> L["EquirectangularPanoramaViewer (panorama_viewer ^3.0.0 com Teto 2048×1024)"]
-    J --> L
+    A["Sensores IMU (Rotation Vector Android/iOS + fallback dchs_motion_sensors)"] --> B["Captura Guiada (SphereCaptureScreen / SpatialCaptureController)"]
+    C["Câmera Mais Aberta (Camera2 nativo / CameraX + Trava AE/AF e Retrato)"] --> B
+    B --> D["SphereIncrementalPreview (Atlas 2048x1024 Bilinear + Shader Reuse)"]
+    B --> E["CapturePersistenceIsolate (Gravacao Atomica + Limpeza Cache Temp + session.json / session_metadata.json)"]
+    E --> F{"Pipeline de Stitching"}
+    F -->|Nativo 4K GPano Android/iOS| G["sphere_core C++17 Zero-OpenCV (FAST-9/rBRIEF -> 2pt RANSAC -> Joint BA -> Brown-Conrady -> Graph-Cut -> Vignette -> Multi-Band 5L -> PyrLK -> Nadir Patcher)"]
+    F -->|Dart Isolate 2K / Remoto| H["EquirectangularStitchingService (ProcessingIsolate local ou Upload Multipart)"]
+    G --> I["EventChannel sphere_360/progress (Android e iOS)"]
+    G --> J["Panorama Equiretangular 4K (4096x2048 GPano XMP)"]
+    H --> K["Panorama Equiretangular 2K (2048x1024)"]
+    K --> L["RectilinearAiEditService (Opcional: Viewports Retilineos / Cubemap -> Backend Externo -> Blend-Back)"]
+    J --> M["SpherePanoramaViewer (GPU FragmentShader sphere_viewer.frag + Fallback 2D)"]
+    K --> N["EquirectangularPanoramaViewer (panorama_viewer ^3.0.0 + Giroscopio + Teto 2K)"]
+    L --> N
+    J --> O["SphereSessionStore & SphereStorageManagementScreen (Auditoria de Disco e Limpeza de Frames Crus)"]
 ```
 
-### Estrutura de Camadas em `lib/`
+### Estrutura de Camadas do Plugin
 
 ```text
-lib/
-├── sphere_360.dart                                        # Ponto de entrada público (exports)
-├── core/
-│   ├── math/
-│   │   ├── quaternion_math.dart                           # Quaternions unitários, produto escalar 3D e projeção 2:1
-│   │   └── spherical_grid.dart                            # Grade esférica (0°, ±45°, ±90°) e busca de nó mais próximo
-│   └── isolates/
-│       ├── capture_persistence_isolate.dart               # Fila serial em Isolate para JPEG e session_metadata.json
-│       └── processing_isolate.dart                        # Stitching local (opencv_dart opcional), extração retilínea e blend-back
-├── features/
-│   ├── capture/
-│   │   ├── models/session_metadata.dart                   # Contrato fortemente tipado de session_metadata.json
-│   │   ├── services/imu_sensor_fusion_service.dart        # Fusão IMU (Rotation Vector + fallback dchs_motion_sensors)
-│   │   ├── controllers/spatial_capture_controller.dart    # Auto-shutter, seleção de lente, trava AE/AF e fila de gravação
-│   │   └── presentation/spatial_hud_painter.dart          # HUD CustomPainter sem gimbal lock dirigido por ValueNotifier
-│   ├── processing/
-│   │   ├── models/stitching_models.dart                   # Configurações 2K e resultados de costura / edição IA
-│   │   ├── services/equirectangular_stitching_service.dart# Orquestrador local (Isolate) e upload multipart remoto
-│   │   └── services/rectilinear_ai_edit_service.dart      # Extração retilínea/cubemap, chamada IA e blend-back na esfera
-│   └── viewer/
-│       └── presentation/equirectangular_panorama_viewer.dart # Visualizador 3D panorama_viewer ^3.0.0 com teto 2048×1024
-└── src/                                                   # Infraestrutura nativa do plugin (Camera2, CameraX, Android/iOS)
-    ├── camera/
-    ├── capture/
-    ├── logging/
-    └── orientation/
+sphere_360/
+├── .pubignore                                             # Exclusão de builds, datasets e auditorias no pacote pub
+├── shaders/
+│   ├── sphere_panorama.frag                               # Shader do preview incremental durante a captura
+│   └── sphere_viewer.frag                                 # Shader GPU perspectiva gnomônica GPano do visualizador 360°
+├── ios/
+│   ├── sphere_360.podspec                                 # CocoaPods (C++17 + sphere_core + PrivacyInfo.xcprivacy)
+│   └── sphere_360/
+│       ├── Package.swift                                  # SwiftPM (target sphere_core C++17 + sphere_360 + PrivacyInfo)
+│       └── Sources/
+│           ├── sphere_core/
+│           │   ├── include/sphere_core.h                  # API C compartilhada Android/iOS
+│           │   └── sphere_core.cpp                        # Motor C++17 Zero-OpenCV (Graph-Cut, Multi-Band, BA, FAST/rBRIEF, PyrLK, Nadir)
+│           └── sphere_360/
+│               ├── Sphere360Plugin.swift                  # MethodChannel + EventChannels (orientation, progress)
+│               ├── SpherePanoramaGenerator.swift          # Orquestrador iOS 4K acoplado ao sphere_core
+│               ├── RotationStreamHandler.swift            # CoreMotion quaternion stream
+│               └── PrivacyInfo.xcprivacy                  # Privacy Manifest App Store
+├── android/
+│   ├── build.gradle.kts                                   # AGP + Kotlin + CMake C++17 + consumerProguardFiles (sem OpenCV)
+│   ├── consumer-rules.pro                                 # Regra R8/ProGuard preservando ponte JNI SphereNativeCore
+│   └── src/main/
+│       ├── cpp/
+│       │   ├── CMakeLists.txt                             # Compilação -O3 -fvisibility=hidden --gc-sections do sphere_core
+│       │   └── sphere_jni.cpp                             # Bindings JNI para SphereNativeCore
+│       └── kotlin/com/example/sphere_360/
+│           ├── Sphere360Plugin.kt                         # MethodChannel + EventChannels (orientation, progress)
+│           ├── SphereNativeCore.kt                        # Declarações external JNI
+│           ├── SphereReferencePanoramaGenerator.kt        # Orquestrador Android 4K (Brown-Conrady + sphere_core)
+│           ├── SpherePoseRefiner.kt                       # Refinamento visual via FAST-9/rBRIEF + 2-pt RANSAC + Joint BA
+│           ├── SphereGraphCutSeamFinder.kt                # Graph-Cut α-expansion (JNI + fallback Kotlin)
+│           ├── SphereMultiBandBlender.kt                  # Multi-Band esférico 5 níveis (JNI + fallback Kotlin)
+│           ├── SphereSeamFlowAligner.kt                   # Alinhamento local PyrLK na faixa de emenda
+│           ├── SphereVignetteCalibrator.kt                # Calibração radial de vinheta Goldman IRLS
+│           ├── SphereNadirPatcher.kt                      # Reconstrução gnomônica harmônica do nadir
+│           ├── Camera2Controller.kt                       # Captura Camera2 nativa com guards API 28+
+│           ├── CameraOpticsReader.kt                      # Intrínsecos, FOV e LENS_DISTORTION (Brown-Conrady)
+│           └── RotationStreamHandler.kt                   # TYPE_ROTATION_VECTOR nativo
+├── cpp_tests/
+│   └── sphere_core_test.cpp                               # Suite nativa C++17 (Graph-Cut 3 rótulos, Multi-Band, BA, FAST/rBRIEF, PyrLK, Nadir)
+└── lib/
+    ├── sphere_360.dart                                    # Barrel file público do plugin
+    ├── core/
+    │   ├── math/
+    │   │   ├── quaternion_math.dart                       # Quaternions unitários, produto escalar 3D e projeção 2:1
+    │   │   └── spherical_grid.dart                        # Grade esférica (0°, ±45°, ±90°) e busca de nó mais próximo
+    │   └── isolates/
+    │       ├── capture_persistence_isolate.dart           # Fila serial atômica em Isolate (+ deleteSource opcional)
+    │       └── processing_isolate.dart                    # Stitching local em Dart, extração retilínea e blend-back
+    ├── features/
+    │   ├── capture/                                       # SpatialCaptureController, ImuSensorFusionService, SessionMetadata, SpatialHudPainter
+    │   ├── processing/                                    # EquirectangularStitchingService, RectilinearAiEditService (cliente externo opcional)
+    │   └── viewer/                                        # EquirectangularPanoramaViewer (panorama_viewer ^3.0.0 + teto 2K)
+    └── src/
+        ├── camera/                                        # Camera2Backend, FlutterCameraBackend, descoberta e calibração óptica
+        ├── capture/
+        │   ├── models/                                    # SphereCaptureSession, SphereStoredSession, SpherePanoramaResult, SphereSessionStorageInfo
+        │   ├── presentation/                              # SphereCaptureScreen, SphereStorageManagementScreen, SpherePanoramaViewer, SphereIncrementalPreview
+        │   ├── services/                                  # SphereSessionStore, SpherePanoramaService, SphereCaptureFinalizer
+        │   ├── guidance/                                  # Guias, estabilidade e rastreamento de captura
+        │   ├── planning/ & optimization/ & coverage/      # Planejador esférico, cobertura e validação visual
+        ├── logging/
+        │   └── sphere_logger.dart                         # Logger desacoplado com callback plugável (SphereLogger.configure)
+        └── orientation/                                   # Modelos e histórico sincronizado de orientação IMU
 ```
-
-### Contrato de `session_metadata.json`
-
-Gravado atomicamente (`.tmp` → `rename`) fora da thread principal em `<sessionDir>/session_metadata.json`:
-
-```json
-{
-  "sessionId": "1734891234567_a1b2c3",
-  "createdAtMs": 1734891234567,
-  "cameraId": "2",
-  "lensLabel": "Ultrawide",
-  "targetWidth": 2048,
-  "targetHeight": 1024,
-  "exposureLocked": true,
-  "focusLocked": true,
-  "frames": [
-    {
-      "id": "ring_0_0",
-      "filePath": "/data/user/0/.../sphere_360/sessions/1734891234567_a1b2c3/frame_001.jpg",
-      "yawRad": 0.0124,
-      "pitchRad": -0.0081,
-      "rollRad": 0.0032,
-      "quaternion": {
-        "x": 0.0016,
-        "y": -0.0040,
-        "z": 0.0062,
-        "w": 0.9999
-      },
-      "fov": {
-        "horizontalDeg": 95.4,
-        "verticalDeg": 74.2
-      },
-      "timestampMs": 1734891235120
-    }
-  ]
-}
-```
-
-> **Compatibilidade retroativa**: `SphereSessionStore.saveSession` continua gravando `session.json` para os stitchers nativos Android/iOS já existentes e passa a gravar simultaneamente `session_metadata.json` em `Isolate`.
 
 ---
 
-## 3. Matemática Espacial
+## 3. Núcleo Nativo C++17 Zero-OpenCV (`sphere_core`)
 
-### 3.1 Quaternions vs. Ângulos de Euler
-Ângulos de Euler (`yaw`, `pitch`, `roll`) sofrem **gimbal lock** quando `|pitch| → 90°` (zênite e nadir): os eixos de `yaw` e `roll` alinham-se, produzindo saltos de `±180°` e perda de um grau de liberdade.
+Compartilhado entre Android (`CMakeLists.txt` + `sphere_jni.cpp`) e iOS (`Package.swift` + `sphere_360.podspec`), o núcleo em [`ios/sphere_360/Sources/sphere_core/sphere_core.cpp`](ios/sphere_360/Sources/sphere_core/sphere_core.cpp) entrega 100% de paridade fotogramétrica sem depender do AAR OpenCV:
 
-No Sphere360:
-- Toda a orientação em tempo real é representada como um **quaternion unitário** `q = (x, y, z, w)` com `||q|| = 1`, obtido via `TYPE_ROTATION_VECTOR` (Android), `CMMotionManager.attitude.quaternion` (iOS) ou matriz de rotação de `dchs_motion_sensors`.
-- O vetor óptico da câmera traseira (`eixo local -Z`) no referencial do mundo é calculado diretamente por rotação de quaternion:
+| Estágio | Função C (`sphere_core.h`) | Algoritmo / Referência | Benefício |
+| :--- | :--- | :--- | :--- |
+| **1. Features & Matching** | `sphere_extract_features`, `sphere_match_descriptors` | FAST-9 + Harris + rBRIEF (256-bit) com *8×8 Spatial Grid Bucketing* e Hamming/Lowe POPCNT | Substitui OpenCV AKAZE/ORB (~15–55 MB → `< 300 KB`) e ativa refinamento visual no iOS. |
+| **2. Estimação Robusta SO(3)** | `sphere_ransac_2pt_rotation` | 2-Point TRIAD RANSAC com pré-filtro angular + refinamento exato 4×4 Jacobi Horn/Davenport | Elimina *outliers* em pares sobrepostos em poucos milissegundos. |
+| **3. Bundle Adjustment Conjunto** | `sphere_bundle_adjust_joint` | Levenberg-Marquardt + Huber loss + Cholesky exato + prior gravitacional anisotrópico + escala focal `f' = f·exp(s)` + *horizon leveling* | Fecha o loop 360° sem degraus e nivela o horizonte globalmente. |
+| **4. Distorção de Lente** | `sphere_distort_point`, `sphere_undistort_point` | Modelo radial/tangencial **Brown-Conrady** (`k1, k2, k3, p1, p2`) | Corrige curvatura residual em lentes *ultra-wide* no BA e na composição 4K. |
+| **5. Seleção de Emendas** | `sphere_graph_cut_seams` | Graph-Cut α-expansion (Dinic Min-Cut/Max-Flow) com wrap 360°, junções triplas e termos de fronteira | Move cortes para longe de bordas de objetos e regiões de paralaxe. |
+| **6. Calibração de Vinheta** | `sphere_estimate_vignette` | IRLS Huber radial `V(r) = 1 + c1·r² + c2·r⁴` (Goldman, IEEE TPAMI 2010) | Remove escurecimento de cantos antes da fusão fotométrica. |
+| **7. Fusão Multi-Band** | `sphere_mb_create/feed/blend/destroy` | Pirâmide Laplaciana esférica 5 níveis em RGB linear + **Normalized Convolution** (Knutsson & Westin) + reflexão polar | Transições suaves sem halos de borda nem artefatos nos polos. |
+| **8. Fluxo Ótico na Emenda** | `sphere_estimate_seam_flow` | Lucas-Kanade piramidal iterativo (`PyrLK`, Bouguet) restrito à faixa de emenda com wrap 360° | Mitiga fantasmas residuais por paralaxe em objetos próximos. |
+| **9. Micro-Buracos & Nadir** | `sphere_fill_micro_holes`, `sphere_patch_nadir` | Preenchimento de micro-triângulos + disco tangente gnomônico `192×192` com difusão harmônica SOR em espaço linear | Fecha falhas no nadir mantendo métrica real de cobertura fotográfica separada. |
+
+---
+
+## 4. Recursos do Plugin Flutter & Guia Rápido de Uso
+
+### 4.1 Logger Desacoplado (`SphereLogger`)
+O plugin não depende mais de `talker_flutter`. Por padrão escreve via `dart:developer.log`; o aplicativo hospedeiro pode conectar Talker, Sentry, Crashlytics ou logger próprio na inicialização:
+
+```dart
+SphereLogger.configure((level, message, {tag, error, stackTrace}) {
+  // Redirecione para Talker, Sentry, Crashlytics, etc.
+  debugPrint('[$level][${tag ?? 'Sphere360'}] $message');
+});
+```
+
+### 4.2 Progresso Unificado de Stitching (`sphere_360/progress`)
+Tanto **Android** quanto **iOS** emitem eventos em tempo real no `EventChannel('sphere_360/progress')` durante `SpherePanoramaService.generate(...)`:
+
+```dart
+final panoramaService = SpherePanoramaService();
+final sub = panoramaService.progressEvents.listen((event) {
+  final stage = event['stage'] as String? ?? 'Processando';
+  final progress = (event['progress'] as num?)?.toDouble() ?? 0.0;
+  debugPrint('$stage: ${(progress * 100).round()}%');
+});
+```
+
+### 4.3 Visualizadores 360°
+- **`SpherePanoramaViewer` (Recomendado para panoramas 4K nativos):** usa `shaders/sphere_viewer.frag` com projeção perspectiva gnomônica na convenção GPano exata do stitcher nativo, gerenciamento seguro de VRAM (`ImageInfo` e `FragmentShader` descartados no `dispose()`) e fallback 2D automático.
+- **`EquirectangularPanoramaViewer` (Alternativa com giroscópio e teto 2K):** encapsula `panorama_viewer ^3.0.0` com `ResizeImage.resizeIfNeeded(2048, 1024, provider)` e suporte a `SensorControl.orientation`.
+
+### 4.4 Preview Incremental 2K durante a Captura
+`SphereIncrementalAtlas` opera em **`2048×1024`** com amostragem bilinear e reutilização de `FragmentShader` (`shaders/sphere_panorama.frag`), atualizando a esfera ao vivo sem recriar shaders por frame.
+
+### 4.5 Gerenciamento de Armazenamento e Limpeza de Frames Crus
+O `SphereSessionStore` expõe auditoria detalhada de disco por sessão e limpeza segura de arquivos brutos, acompanhados pela tela pronta **`SphereStorageManagementScreen`**:
+
+```dart
+final store = const SphereSessionStore();
+
+// Lista sessões ordenadas por tamanho total em disco
+final items = await store.listSessionStorageInfo();
+
+// Remove frame_*.jpg e relatórios diagnósticos preservando
+// panorama.jpg, session.json e session_metadata.json
+final freedBytes = await store.deleteRawFrames(sessionId);
+debugPrint('Liberados: ${SphereSessionStorageInfo.formatBytes(freedBytes)}');
+```
+
+Para abrir a tela reutilizável de gestão de armazenamento diretamente no app hospedeiro:
+
+```dart
+Navigator.of(context).push(
+  MaterialPageRoute<void>(
+    builder: (_) => SphereStorageManagementScreen(
+      onStorageChanged: () => reloadGallery(),
+    ),
+  ),
+);
+```
+
+### 4.6 Contrato de Metadados (`session.json` e `session_metadata.json`)
+`SphereSessionStore.saveSession` persiste atomicamente em `Isolate`:
+- `session.json` — manifesto consumido pelos stitchers nativos Android/iOS (incluindo `cameraCalibration`, `intrinsicCalibration`, `distortion` Brown-Conrady e sincronização de timestamps).
+- `session_metadata.json` — contrato fortemente tipado (`SessionMetadata`) com poses em quaternion, Euler derivado e FOV por frame para o pipeline Dart/remoto (`EquirectangularStitchingService`).
+
+Ambos os manifestos e o `panorama.jpg` são preservados quando `deleteRawFrames(sessionId)` é executado.
+
+---
+
+## 5. Matemática Espacial
+
+### 5.1 Quaternions vs. Ângulos de Euler
+Toda a orientação em tempo real é representada como quaternion unitário `q = (x, y, z, w)` (`||q|| = 1`), eliminando *gimbal lock* no zênite (`+90°`) e nadir (`-90°`). O eixo óptico da câmera traseira (`-Z` local) no mundo é:
 
 ```text
 v_cam = normalize(q * (0, 0, -1) * q⁻¹)
 ```
 
-- Os campos `yawRad`, `pitchRad` e `rollRad` são derivados de `q` **apenas** no momento de exportar o `session_metadata.json`, nunca para guiar o HUD ou o auto-shutter.
+### 5.2 Grade Esférica & Auto-Shutter
+- `SphericalGrid.standardRings()` gera 5 faixas de latitude (`0°`, `±45°`, `±90°`) com vetores unitários pré-computados `v_target = (cos(φ)·sin(θ), cos(φ)·cos(θ), sin(φ))`.
+- O erro angular `α = arccos(clamp(dot(v_cam, v_target), -1, 1))` libera o auto-shutter quando `α < 2,5°`, velocidade angular `ω ≤ 6,0 °/s` sustentada por `160 ms` e fora do *cooldown* (`450 ms`).
 
-### 3.2 Grade Esférica (`0°`, `±45°`, `±90°`)
-A classe `SphericalGrid.standardRings()` gera 5 faixas de latitude inspiradas no Teleport 360:
-- **Equador (`0°`)**: 8 alvos espaçados a cada `45°` de azimute.
-- **Anel superior (`+45°`)**: 6 alvos espaçados a cada `60°` (com defasagem de fase `0,5` passo para melhorar sobreposição).
-- **Anel inferior (`-45°`)**: 6 alvos espaçados a cada `60°` (defasagem de fase `0,5`).
-- **Zênite (`+90°`)** e **Nadir (`-90°`)**: 2 alvos polares dedicados.
-
-Cada nó `(θ, φ)` (azimute `θ ∈ [-π, π]`, elevação `φ ∈ [-π/2, π/2]`) é pré-convertido em vetor unitário 3D:
-
-```text
-v_target = ( cos(φ) * sin(θ),  cos(φ) * cos(θ),  sin(φ) )
-```
-
-### 3.3 Critério de Auto-Shutter
-A distância angular real `α` entre o eixo óptico atual `v_cam` e o alvo esférico `v_target` é obtida pelo produto escalar 3D (totalmente invariante nos polos):
-
-```text
-α = arccos( clamp( dot(v_cam, v_target), -1.0, 1.0 ) )
-```
-
-O `AutoShutterEvaluator` libera o disparo automático **somente** quando todas as condições são satisfeitas simultaneamente:
-1. `α < 2,5°` (`0,0436 rad`);
-2. Velocidade angular `ω ≤ 6,0 °/s` (`≈ 0,105 rad/s`), evitando *motion blur* e defasagem entre timestamp do IMU e exposição;
-3. Estabilidade sustentada por janela mínima configurável (`160 ms` por padrão) e fora do intervalo de *cooldown* (`450 ms`).
-
-### 3.4 Mapeamento Equiretangular 2:1 (`2048×1024`)
-Para projeção direta de coordenadas esféricas `(θ, φ)` em uma imagem equiretangular de largura `W` e altura `H` (razão exata `2:1`, padrão `W = 2048`, `H = 1024`):
-
-```text
-u = ((θ + π) / (2 * π)) * W
-v = ((π / 2 - φ) / π) * H
-```
-
-E sua inversa (usada no projetor esférico em `ProcessingIsolate` e no *blend-back* retilíneo):
-
-```text
-θ = (u / W) * 2 * π - π
-φ = π / 2 - (v / H) * π
-```
-
-Na extração de viewports retilíneos / cubemap, a amostragem bilinear usa **wrap horizontal periódico** (`u mod W`), eliminando emendas na costura entre `θ = -π` e `θ = +π`.
+### 5.3 Mapeamento Equiretangular 2:1 & Distorção Brown-Conrady
+- Convenção equiretangular GPano (`4096×2048` nativo ou `2048×1024` no pipeline Dart):
+  - `lon = π - 2π·u` (`u ∈ [0, 1)` com wrap periódico horizontal)
+  - `lat = π/2 - π·v` (`v ∈ [0, 1]`)
+- Distorção direta Brown-Conrady (`(xu, yu) → (xd, yd)`):
+  - `r² = xu² + yu²`, `rad = 1 + k1·r² + k2·r⁴ + k3·r⁶`
+  - `xd = xu·rad + 2·p1·xu·yu + p2·(r² + 2·xu²)`
+  - `yd = yu·rad + p1·(r² + 2·yu²) + 2·p2·xu·yu`
 
 ---
 
-## 4. Stack de Pacotes Flutter & Serviços de IA
+## 6. Stack de Pacotes & Empacotamento de Produção
 
-| Camada | Pacote / Serviço | Versão / Contrato | Papel no Pipeline | Pontos de Atenção |
-| :--- | :--- | :--- | :--- | :--- |
-| **Câmera** | `camera` (+ Camera2 nativo) | `^0.12.2` | Preview ao vivo, seleção da lente traseira mais aberta e disparo JPEG | Em Android/CameraX, `setExposureMode(ExposureMode.locked)` e `setFocusMode(FocusMode.locked)` podem lançar `CameraException`/`PlatformException` dependendo da HAL; cada trava é isolada em `CameraOpticalGuard` após o 1º disparo. |
-| **IMU / Sensores** | `dchs_motion_sensors` + canal nativo | `^3.0.0` | Leitura de orientação fundida e giroscópio (`rad/s`) | `AbsoluteOrientationEvent` do `dchs_motion_sensors` expõe ângulos de Euler; por isso o `ImuSensorFusionService` prioriza o `Rotation Vector` nativo em quaternion e, no fallback `dchs_motion_sensors`, converte `getRotationMatrix(acc, mag)` para `Quaternion` unitário. |
-| **Álgebra 3D** | `vector_math` | `^2.4.4` | `Quaternion`, `Vector3`, `Matrix3` em precisão `Float64` (`vector_math_64.dart`) | Sempre normalizar quaternions após interpolação ou desserialização para evitar deriva de escala em rotações sucessivas. |
-| **Manipulação de Imagem em Isolate** | `image` | `^4.5.4` | Decodificação/codificação JPEG, projeção esférica, extração retilínea e *blend-back* em `Isolate.run` | `dart:ui` não opera em isolates puros de background; `package:image` permite processamento 100% fora da UI thread, exigindo cuidado com alocação de RAM (limitar resolução intermediária). |
-| **Stitching Local (Opcional)** | `opencv_dart` (via `OpenCvLocalStitchRunner`) | Delegate plugável | Costura local acelerada por OpenCV (`cv.Stitcher`) dentro de `Isolate` | Binários nativos aumentam o tamanho do APK/IPA e o pico de memória; o serviço aceita o delegate de forma opcional e mantém projetor esférico em Dart + upload remoto como alternativas leves. |
-| **Visualizador 3D** | `panorama_viewer` | `^3.0.0` | Renderização esférica interativa com toque, pinça e giroscópio | Texturas 4K/8K causam OOM ou falha de GPU em celulares intermediários; `EquirectangularPanoramaViewer` aplica `ResizeImage.resizeIfNeeded(2048, 1024, provider)` por padrão. |
-| **Edição por IA** | `RectilinearAiEditService` + Backend HTTP (`backend/server.py`) | Multipart HTTP / OpenAI / BFL | Limpeza de nadir, harmonização de cor/exposição e reparo de costuras | Evite enviar o equiretangular bruto para edições locais: extraia viewports retilíneos (ou faces de cubemap 90°), edite na projeção plana sem distorção e faça *blend-back* com margem suave (`featherFraction = 0.12`). Nunca embutir chaves de API no app cliente. |
-
----
-
-## 5. Fluxo Ponta a Ponta (6 Etapas)
-
-1. **Inicialização Óptica e Calibração IMU**
-   O app solicita permissão de câmera, identifica a lente traseira de maior campo de visão horizontal (`CameraOpticalGuard.selectWidestBackCamera` / `SphereCameraDiscoveryService`) e inicia o stream de quaternions + velocidade angular (`ImuSensorFusionService`).
-2. **Geração da Grade Esférica e HUD 60 FPS**
-   `SphericalGrid.standardRings()` cria os anéis em `0°`, `+45°`, `-45°`, `+90°` e `-90°`. O `SpatialHudPainter` projeta os vetores 3D no plano da câmera via `q⁻¹ · v_target`, atualizando a mira e a seta direcional via `ValueListenable` sem reconstruir a árvore de widgets.
-3. **Auto-Shutter Guiado e Trava Óptica (Foto #1)**
-   Quando o usuário centraliza um nó (`α < 2,5°`) e estabiliza o aparelho (`ω ≤ 6,0°/s` por `160 ms`), o `SpatialCaptureController` dispara a captura. Imediatamente após o primeiro clique, `CameraOpticalGuard.lockExposureAndFocus` aplica `ExposureMode.locked` e `FocusMode.locked` com proteção independente contra falhas da HAL Android.
-4. **Persistência Assíncrona em `Isolate`**
-   Cada frame capturado entra na fila serial do `CapturePersistenceIsolate`, que copia/reencoda o JPEG e atualiza `session_metadata.json` atomicamente em segundo plano, mantendo o preview e o stream do giroscópio sem *stutter*.
-5. **Costura Equiretangular 2K (`2048×1024`)**
-   Ao finalizar a sessão, `EquirectangularStitchingService` executa o stitching:
-   - **Modo local (`localIsolate`)**: utiliza `OpenCvLocalStitchRunner` (`opencv_dart`) quando fornecido ou o projetor esférico 2:1 em Dart dentro de `ProcessingIsolate`.
-   - **Modo remoto (`remoteBackend`)**: envia todos os JPEGs + `session_metadata.json` em multipart HTTP para costura em servidor e salva a exportação `2048×1024`.
-6. **Edição Seletiva por IA (Retilínea) e Visualização 3D**
-   Opcionalmente, `RectilinearAiEditService` extrai viewports retilíneos (como o nadir em `pitch = -π/2` ou faces de cubemap `90°`), envia ao backend de IA e realiza o *blend-back* com suavização cossenoidal na esfera 2:1. Por fim, `EquirectangularPanoramaViewer` (`panorama_viewer ^3.0.0`) renderiza o resultado em 3D respeitando o teto de textura `2048×1024`.
+| Camada | Pacote / Componente | Papel no Plugin | Notas de Produção |
+| :--- | :--- | :--- | :--- |
+| **Núcleo Nativo** | `sphere_core` (C++17) | Stitching 4K completo (Android JNI + iOS SwiftPM/CocoaPods) | Zero OpenCV; compilado com `-O3 -fvisibility=hidden --gc-sections` (`< 300 KB`). |
+| **Câmera** | `camera: ^0.12.2` + `Camera2Controller` nativo | Preview, seleção da lente mais aberta, trava AE/AF e orientação retrato | Guards `Build.VERSION_CODES.P` (API 28+) para calibração/distorção no Android. |
+| **Armazenamento** | `path_provider: ^2.1.6` | Persistência de sessões, manifestos e auditoria de disco | Limpeza automática de arquivos temporários da câmera em `CapturePersistenceIsolate`. |
+| **Logger** | `SphereLogger` (nativo `dart:developer`) | Logging desacoplado com callback `SphereLogger.configure` | `talker_flutter` e `image_size_getter` foram removidos do plugin para zero conflito de versão. |
+| **Pipeline Espacial Dart** | `dchs_motion_sensors: ^3.0.0`, `vector_math: ^2.4.4`, `image: ^4.5.4`, `panorama_viewer: ^3.0.0` | Fallback IMU, álgebra `Float64`, `ProcessingIsolate` / `RectilinearAiEditService` e `EquirectangularPanoramaViewer` | Usados pelo pipeline modular em `lib/core/` e `lib/features/`. |
+| **Edição Retilínea por IA (Opcional)** | `RectilinearAiEditService` | Extração de viewports retilíneos/cubemap e *blend-back* com *feathering* | Cliente agnóstico de backend (via interface `RectilinearAiEditor` ou endpoint HTTP externo); o antigo servidor local `backend/server.py` foi removido. |
+| **Hardening Release** | `android/consumer-rules.pro`, `PrivacyInfo.xcprivacy`, `.pubignore` | Proteção JNI sob R8/ProGuard, conformidade App Store e pacote limpo | Evita `UnsatisfiedLinkError` em builds Release Android e exclui artefatos/builds da publicação. |
 
 ---
 
-## 6. Recomendações de Hardware e Configurações de Captura
+## 7. Recomendações de Hardware e Configurações de Captura
 
 | Componente / Parâmetro | Mínimo Suportado | Recomendado para Produção | Justificativa Técnica |
 | :--- | :--- | :--- | :--- |
-| **Câmera Principal (Wide ~24–28mm)** | **12 MP** (FOV H ≥ 65°) | **12 MP – 50 MP** com captura em modo *binning* 12 MP (4:3) | Sensores de 48/50/200 MP com *pixel binning* para 12 MP oferecem menor ruído em ambientes internos e tempo de captura rápido; usar resolução nativa acima de 12 MP por frame aumenta muito latência de I/O sem ganho perceptível no panorama 2K. |
-| **Câmera Ultra-Wide (~13–16mm)** | **8 MP** (FOV H ≥ 95°) | **12 MP – 48 MP** com autofoco / correção de distorção | Maior FOV reduz o número de fotos necessárias (de ~26 para ~16–22 frames), diminuindo erros de paralaxe e costuras; preferir sensores ≥ 12 MP para evitar perda de nitidez nas bordas. |
-| **Sensores IMU** | Acelerômetro + Giroscópio físico (`TYPE_GAME_ROTATION_VECTOR`) | **IMU 6-eixos + Magnetômetro** (`TYPE_ROTATION_VECTOR` / `CMMotionManager` ≥ 60 Hz) | Sem giroscópio físico (apenas acelerômetro + magnetômetro), o atraso e o ruído inviabilizam o critério `α < 2,5°` e degradam o alinhamento inicial. |
-| **RAM** | **4 GB** | **6 GB – 8 GB+** | Decodificação simultânea de múltiplos frames em `Isolate` + textura OpenGL/Impeller de preview e stitching local pode exigir 300–600 MB de pico. |
-| **Armazenamento Livre** | **500 MB** | **2 GB+** (UFS 2.2 / NVMe) | Uma sessão de 22 frames JPEG (2–4 MB/frame) + artefatos intermediários e panorama final consome ~60–120 MB por captura. |
-| **Teto de Textura no Viewer** | **2048 × 1024** (`2K`, 2:1) | **2048 × 1024** padrão (opcional `4096 × 2048` apenas em flagships com ≥ 8 GB RAM) | Uma textura RGBA `2048×1024` ocupa ~8 MB na GPU e roda suavemente em qualquer dispositivo Android/iOS; `4096×2048` quadruplica o consumo (~32 MB) e excede limites de textura de GPUs móveis antigas. |
-| **Configurações de Captura** | `ResolutionPreset.high` ou `max`, JPEG 90%, `maxFrameLongEdge: 2048`, AE/AF travados após Foto #1, `α < 2,5°`, `ω ≤ 6°/s` | Ultra-wide em 4:3, `maxFrameLongEdge: 2048–2560`, JPEG 92%, AE/AF travados após Foto #1, giro sobre o ponto nodal da câmera (não do corpo) | Manter o celular próximo ao eixo óptico reduz paralaxe em ambientes internos; limitar a aresta longa dos frames a ~2048 px acelera a gravação em `Isolate`, reduz o payload de upload e preserva folga de sobreamostragem para saída final `2048×1024`. |
+| **Câmera Principal (Wide ~24–28mm)** | **12 MP** (FOV H ≥ 65°) | **12 MP – 50 MP** em modo *pixel binning* 12 MP (4:3) | Menor ruído em ambientes internos e captura rápida sem gargalo de I/O. |
+| **Câmera Ultra-Wide (~13–16mm)** | **8 MP** (FOV H ≥ 95°) | **12 MP – 48 MP** com calibração `LENS_DISTORTION` | Menos frames por esfera, menos emendas e correção Brown-Conrady nativa. |
+| **Sensores IMU** | Acelerômetro + Giroscópio físico (`TYPE_GAME_ROTATION_VECTOR`) | **IMU 6-eixos + Magnetômetro** (`TYPE_ROTATION_VECTOR` / `CMMotionManager` ≥ 60 Hz) | Garante estabilidade do auto-shutter e alinhamento inicial preciso para o Bundle Adjustment. |
+| **RAM** | **4 GB** | **6 GB – 8 GB+** | Decodificação sob demanda (1 frame por vez no iOS/Android) + composição 4K (`4096×2048`). |
+| **Armazenamento Livre** | **500 MB** | **2 GB+** | Após gerar o `panorama.jpg`, o app pode liberar ~90% do espaço da sessão via `deleteRawFrames`. |
+| **Textura no Viewer** | **2048 × 1024** (`2K`) | **4096 × 2048** (`4K`) no `SpherePanoramaViewer` GPU (ou `2048×1024` no `EquirectangularPanoramaViewer`) | O shader GPU descarta `ImageInfo` explicitamente (~33,5 MB em 4K) evitando vazamento de VRAM. |
 
 ---
 
-## 7. Documentos Complementares
+## 8. Testes e Validação
 
-- [ios/STITCHING.md](ios/STITCHING.md) — Auditoria e detalhes do compositor nativo iOS/Android.
-- [backend/README.md](backend/README.md) — Configuração do backend local de aprimoramento por IA (`backend/server.py`).
+```bash
+# 1. Análise estática (plugin e app de exemplo)
+flutter analyze
+(cd example && flutter analyze)
+
+# 2. Testes unitários e de widget Flutter/Dart
+flutter test
+
+# 3. Testes unitários do núcleo nativo C++17 (sphere_core)
+g++ -std=c++17 -O2 -Iios/sphere_360/Sources/sphere_core/include \
+  ios/sphere_360/Sources/sphere_core/sphere_core.cpp \
+  cpp_tests/sphere_core_test.cpp \
+  -o /tmp/sphere_core_test && /tmp/sphere_core_test && rm -f /tmp/sphere_core_test
+
+# 4. Testes unitários Kotlin (Android)
+(cd example/android && ./gradlew :sphere_360:testDebugUnitTest)
+
+# 5. Testes unitários Swift (iOS — requer macOS / Xcode)
+swift test --package-path ios/sphere_360
+```
+
+---
+
+## 9. Documentos Complementares
+
+- [AUDITORIA_TECNICA_SPHERE360.md](AUDITORIA_TECNICA_SPHERE360.md) — Auditoria técnica #1 (diagnóstico inicial de visão computacional e PDI).
+- [AUDITORIA_TECNICA_SPHERE360_2.md](AUDITORIA_TECNICA_SPHERE360_2.md) — Auditoria técnica #2 (pós-4 fases, correções P0/P1/P2 e engenharia de plugin Flutter).
+- [ios/STITCHING.md](ios/STITCHING.md) — Notas históricas e decisões iniciais do porte iOS.

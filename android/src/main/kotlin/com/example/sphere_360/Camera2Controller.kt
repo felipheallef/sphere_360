@@ -13,6 +13,7 @@ import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -40,6 +41,7 @@ internal class Camera2Controller(
     private var sensorOrientation = 0
     private var sensorTimestampSource: Int? = null
     private var continuousAfMode: Int? = null
+    private var afOffSupported = false
     private var highQualityNoiseReductionSupported = false
     private var highQualityEdgeSupported = false
     private var highQualityShadingSupported = false
@@ -47,6 +49,8 @@ internal class Camera2Controller(
     private var awbLockAvailable = false
     @Volatile
     private var exposureLocked = false
+    @Volatile
+    private var lockedFocusDistance: Float? = null
     private var previewSize: Size? = null
     private var jpegSize: Size? = null
 
@@ -95,6 +99,7 @@ internal class Camera2Controller(
 
             started = true
             exposureLocked = false
+            lockedFocusDistance = null
             cameraId = requestedCameraId
             startResult = ResultOnce(mainHandler, result)
         }
@@ -178,6 +183,8 @@ internal class Camera2Controller(
                         CameraMetadata.CONTROL_AE_MODE_ON
                     )
                     applyExposureLock(this)
+                    applyFocusLock(this)
+                    applyPreviewQuality(this)
                     set(
                         CaptureRequest.JPEG_ORIENTATION,
                         sensorOrientation
@@ -203,11 +210,18 @@ internal class Camera2Controller(
                                 CaptureResult.SENSOR_EXPOSURE_TIME
                             )
                             pending.effectiveDistortionCorrectionMode =
-                                captureResult.get(
-                                    CaptureResult.DISTORTION_CORRECTION_MODE
-                                )
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                    captureResult.get(
+                                        CaptureResult.DISTORTION_CORRECTION_MODE
+                                    )
+                                } else {
+                                    null
+                                }
                             pending.captureCompleted = true
-                            lockExposureAfterFirstCapture()
+                            val capturedFocusDistance = captureResult.get(
+                                CaptureResult.LENS_FOCUS_DISTANCE
+                            )
+                            lockExposureAndFocusAfterFirstCapture(capturedFocusDistance)
                             completePendingCaptureIfReady()
                         }
 
@@ -318,6 +332,12 @@ internal class Camera2Controller(
             val afModes = characteristics.get(
                 CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
             )?.toSet() ?: emptySet()
+            val minFocusDistance = characteristics.get(
+                CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
+            ) ?: 0f
+            afOffSupported =
+                afModes.contains(CaptureRequest.CONTROL_AF_MODE_OFF) &&
+                    minFocusDistance > 0f
             continuousAfMode = when {
                 afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) ->
                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -522,9 +542,7 @@ internal class Camera2Controller(
                     CaptureRequest.CONTROL_AE_MODE,
                     CameraMetadata.CONTROL_AE_MODE_ON
                 )
-                continuousAfMode?.let { mode ->
-                    set(CaptureRequest.CONTROL_AF_MODE, mode)
-                }
+                applyFocusLock(this)
                 applyExposureLock(this)
                 applyPreviewQuality(this)
             }.build()
@@ -589,10 +607,39 @@ internal class Camera2Controller(
         }
     }
 
-    private fun lockExposureAfterFirstCapture() {
-        if (exposureLocked || (!aeLockAvailable && !awbLockAvailable)) return
-        exposureLocked = true
-        resumePreview()
+    private fun lockExposureAndFocusAfterFirstCapture(focusDistance: Float?) {
+        var changed = false
+        if (!exposureLocked && (aeLockAvailable || awbLockAvailable)) {
+            exposureLocked = true
+            changed = true
+        }
+        if (lockedFocusDistance == null &&
+            afOffSupported &&
+            focusDistance != null &&
+            focusDistance.isFinite() &&
+            focusDistance >= 0f
+        ) {
+            lockedFocusDistance = focusDistance
+            changed = true
+        }
+        if (changed) {
+            resumePreview()
+        }
+    }
+
+    private fun applyFocusLock(builder: CaptureRequest.Builder) {
+        val focusDistance = lockedFocusDistance
+        if (afOffSupported && focusDistance != null) {
+            builder.set(
+                CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_OFF
+            )
+            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
+            return
+        }
+        continuousAfMode?.let { mode ->
+            builder.set(CaptureRequest.CONTROL_AF_MODE, mode)
+        }
     }
 
     private fun applyExposureLock(builder: CaptureRequest.Builder) {
@@ -731,6 +778,7 @@ internal class Camera2Controller(
         imageReader = null
         previewRequest = null
         exposureLocked = false
+        lockedFocusDistance = null
         producerSurface = null
         surfaceAvailable = false
     }

@@ -271,14 +271,6 @@ packages:
     description: flutter
     source: sdk
     version: "0.0.0"
-  hashcodes:
-    dependency: transitive
-    description:
-      name: hashcodes
-      sha256: "80f9410a5b3c8e110c4b7604546034749259f5d6dcca63e0d3c17c9258f1a651"
-      url: "https://pub.dev"
-    source: hosted
-    version: "2.0.0"
   hooks:
     dependency: transitive
     description:
@@ -295,14 +287,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "4.13.1"
-  image_size_getter:
-    dependency: transitive
-    description:
-      name: image_size_getter
-      sha256: "7c26937e0ae341ca558b7556591fd0cc456fcc454583b7cb665d2f03e93e590f"
-      url: "https://pub.dev"
-    source: hosted
-    version: "2.4.1"
   integration_test:
     dependency: "direct dev"
     description: flutter
@@ -573,7 +557,7 @@ packages:
     source: hosted
     version: "1.1.1"
   share_plus:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: share_plus
       sha256: db40767f130189d53f3ae8a6393c217ff4a492da1baff718a9873679c0c00224
@@ -665,7 +649,7 @@ packages:
     source: hosted
     version: "5.4.1"
   talker_flutter:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: talker_flutter
       sha256: "588be9a7412be3095aefd808ff4937bff137ddf5d6be4d52d535861622b9e90d"

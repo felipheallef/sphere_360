@@ -17,8 +17,6 @@ dependencies:
   panorama_viewer: ^3.0.0
   image: ^4.5.4
   path_provider: ^2.1.6
-  image_size_getter: ^2.4.1
-  talker_flutter: ^5.3.0
 
 dev_dependencies:
   flutter_test:
@@ -32,6 +30,7 @@ dev_dependencies:
 flutter:
   shaders:
     - shaders/sphere_panorama.frag
+    - shaders/sphere_viewer.frag
   # This section identifies this Flutter project as a plugin project.
   # The 'pluginClass' specifies the class (in Java, Kotlin, Swift, Objective-C, etc.)
   # which should be registered in the plugin registry. This is required for

@@ -14,7 +14,7 @@ class SpherePanoramaService {
     'sphere_360/progress',
   );
 
-  /// iOS processing progress. Android keeps its existing method-channel flow.
+  /// Stream unificado de progresso da geração panorâmica (Android e iOS).
   Stream<Map<String, dynamic>> get progressEvents => _progressChannel
       .receiveBroadcastStream()
       .map((event) => Map<String, dynamic>.from(event as Map));

@@ -15,6 +15,7 @@ class FramePersistRequest {
     this.jpegQuality = 92,
     this.maxLongEdge,
     this.reencode = false,
+    this.deleteSource = false,
   });
 
   final String sourcePath;
@@ -22,6 +23,7 @@ class FramePersistRequest {
   final int jpegQuality;
   final int? maxLongEdge;
   final bool reencode;
+  final bool deleteSource;
 }
 
 class FramePersistResult {
@@ -98,6 +100,7 @@ class CapturePersistenceIsolate {
       final bytes = source.readAsBytesSync();
       tempFile.writeAsBytesSync(bytes, flush: true);
       tempFile.renameSync(destination.path);
+      _deleteSourceIfRequested(source, destination, request.deleteSource);
       return FramePersistResult(
         destinationPath: destination.path,
         byteLength: bytes.length,
@@ -109,6 +112,7 @@ class CapturePersistenceIsolate {
     if (decoded == null) {
       tempFile.writeAsBytesSync(rawBytes, flush: true);
       tempFile.renameSync(destination.path);
+      _deleteSourceIfRequested(source, destination, request.deleteSource);
       return FramePersistResult(
         destinationPath: destination.path,
         byteLength: rawBytes.length,
@@ -130,6 +134,7 @@ class CapturePersistenceIsolate {
     );
     tempFile.writeAsBytesSync(encoded, flush: true);
     tempFile.renameSync(destination.path);
+    _deleteSourceIfRequested(source, destination, request.deleteSource);
 
     return FramePersistResult(
       destinationPath: destination.path,
@@ -137,6 +142,21 @@ class CapturePersistenceIsolate {
       width: processed.width,
       height: processed.height,
     );
+  }
+
+  static void _deleteSourceIfRequested(
+    File source,
+    File destination,
+    bool deleteSource,
+  ) {
+    if (!deleteSource || source.path == destination.path) return;
+    try {
+      if (source.existsSync()) {
+        source.deleteSync();
+      }
+    } catch (_) {
+      // Falha ao limpar o cache temporário não invalida o frame já copiado.
+    }
   }
 
   static String _writeJsonAtomicallySync(

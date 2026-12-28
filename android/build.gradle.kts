@@ -46,6 +46,18 @@ android {
 
     defaultConfig {
         minSdk = 24
+        consumerProguardFiles("consumer-rules.pro")
+        externalNativeBuild {
+            cmake {
+                cppFlags("-std=c++17")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
     }
 
     testOptions {
@@ -72,9 +84,6 @@ kotlin {
 }
 
 dependencies {
-    // OpenCV AAR oficial do Maven Central. Usado somente pelo refinamento
-    // visual; o compositor e o modo DISABLED não dependem dele em runtime.
-    implementation("org.opencv:opencv:4.10.0")
     testImplementation("org.jetbrains.kotlin:kotlin-test")
     testImplementation("org.mockito:mockito-core:5.0.0")
 }

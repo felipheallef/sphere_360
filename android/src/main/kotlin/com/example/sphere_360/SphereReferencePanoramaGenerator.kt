@@ -25,16 +25,48 @@ import kotlin.math.sqrt
  * adaptativa com wrap horizontal -> JPEG + GPano.
  */
 internal class SphereReferencePanoramaGenerator {
-    data class Frame(val path: File, var quaternion: Quaternion, val k: K)
-    data class K(val fx: Double, val fy: Double, val cx: Double, val cy: Double)
-    data class LowProjection(val pixels: IntArray, val valid: BooleanArray, val score: FloatArray)
+    data class Frame(val path: File, var quaternion: Quaternion, var k: K)
+    data class K(
+        val fx: Double,
+        val fy: Double,
+        val cx: Double,
+        val cy: Double,
+        val k1: Double = 0.0,
+        val k2: Double = 0.0,
+        val k3: Double = 0.0,
+        val p1: Double = 0.0,
+        val p2: Double = 0.0,
+    ) {
+        val hasDistortion: Boolean
+            get() = abs(k1) > 1e-6 || abs(k2) > 1e-6 || abs(k3) > 1e-6 || abs(p1) > 1e-6 || abs(p2) > 1e-6
+
+        /** Distorção direta Brown-Conrady (xu, yu) -> (xd, yd) para amostragem em imagem distorcida. */
+        fun distortNormalized(xu: Double, yu: Double): Pair<Double, Double> {
+            if (!hasDistortion) return xu to yu
+            val r2 = xu * xu + yu * yu
+            val r4 = r2 * r2
+            val r6 = r4 * r2
+            val rad = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+            val dx = 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu)
+            val dy = p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu
+            return (xu * rad + dx) to (yu * rad + dy)
+        }
+    }
+    data class LowProjection(
+        val pixels: IntArray,
+        val valid: BooleanArray,
+        val score: FloatArray,
+        val rSquared: FloatArray = FloatArray(pixels.size),
+    )
 
     fun generate(
         sessionDirectory: File,
         requested: String,
         refinementMode: SpherePoseRefinementMode = SpherePoseRefinementMode.VISUAL_REFINEMENT,
+        progress: ((String, Double) -> Unit)? = null,
     ): Map<String, Any> {
         require(sessionDirectory.isDirectory) { "Diretório da sessão não encontrado." }
+        progress?.invoke("reading_frames", 0.02)
         val manifest = JSONObject(File(sessionDirectory, "session.json").readText())
         val fovH = manifest.getDouble("horizontalFov")
         val fovV = manifest.getDouble("verticalFov")
@@ -46,13 +78,12 @@ internal class SphereReferencePanoramaGenerator {
             val orientation = raw.optJSONObject("orientation") ?: continue
             val path = resolveFramePath(sessionDirectory, raw.optString("path"))
             if (!path.isFile) continue
-            val bitmap = loadOrientedBitmap(path)
+            val (orientedW, orientedH) = decodeOrientedSize(path)
             val q = Quaternion(
                 orientation.getDouble("w"), orientation.getDouble("x"),
                 orientation.getDouble("y"), orientation.getDouble("z"),
             ).normalized()
-            val k = intrinsics(manifest, calibration, bitmap, path)
-            bitmap.recycle()
+            val k = intrinsics(manifest, calibration, orientedW, orientedH, path)
             frames += Frame(path, q, k)
         }
         require(frames.isNotEmpty()) { "Nenhuma fotografia válida." }
@@ -61,102 +92,232 @@ internal class SphereReferencePanoramaGenerator {
             SpherePoseRefiner.InputFrame(
                 path = it.path,
                 quaternion = SpherePoseRefiner.Quaternion(it.quaternion.w, it.quaternion.x, it.quaternion.y, it.quaternion.z),
-                intrinsics = SpherePoseRefiner.Intrinsics(it.k.fx, it.k.fy, it.k.cx, it.k.cy),
+                intrinsics = SpherePoseRefiner.Intrinsics(
+                    it.k.fx, it.k.fy, it.k.cx, it.k.cy,
+                    it.k.k1, it.k.k2, it.k.k3, it.k.p1, it.k.p2,
+                ),
             )
         }
+        progress?.invoke("refining_pose", 0.10)
         val poseResult = SpherePoseRefiner().refine(poseInputs, refinementMode)
         if (poseResult.status == "SUCCESS") {
+            val fScale = poseResult.focalScale
             frames.forEachIndexed { index, frame ->
                 val q = poseResult.quaternions[index]
                 frame.quaternion = Quaternion(q.w, q.x, q.y, q.z)
+                if (abs(fScale - 1.0) > 1e-4) {
+                    frame.k = frame.k.copy(fx = frame.k.fx * fScale, fy = frame.k.fy * fScale)
+                }
             }
         }
 
         val useCompactLow = frames.size > 20
         val lowW = if (useCompactLow) 512 else 1024
         val lowH = if (useCompactLow) 256 else 512
-        val (labels, gains) = computeSeamLabelsAndGains(frames, lowW, lowH)
+        val seamRadius = if (useCompactLow) 3 else 6
+        progress?.invoke("optimizing_seams", 0.35)
+        val lowStage = computeSeamLabelsGainsAndMultiBand(frames, lowW, lowH, seamRadius)
+        val labels = lowStage.labels
+        val gains = lowStage.gains
+        val vignette = lowStage.vignette
+        val seamBand = lowStage.seamBand
+        val seamFlow = lowStage.seamFlow
         val width = 4096
         val height = 2048
-        val seamBand = computeSeamBand(
+        progress?.invoke("composing_4k", 0.62)
+        val feathered = composeHigh(
+            frames,
             labels,
+            gains,
+            vignette,
+            width,
+            height,
             lowW,
             lowH,
-            radius = if (useCompactLow) 3 else 6,
+            seamBand = seamBand,
+            seamFlow = seamFlow,
+            multiBandLow = lowStage.multiBandLow,
         )
-        val feathered = composeHigh(frames, labels, gains, width, height, lowW, lowH, seamBand = seamBand)
-
-        val pdiBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        pdiBitmap.setPixels(feathered.pixels, 0, width, 0, 0, width, height)
-        val pdiFile = File(sessionDirectory, "panorama_reference_pdi.jpg")
-        pdiFile.outputStream().use { pdiBitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-        pdiBitmap.recycle()
-
-        val finalFile = File(sessionDirectory, "panorama.jpg")
-        val blendFile = File(sessionDirectory, "panorama_blend.jpg")
-        val maxFile = File(sessionDirectory, "panorama_max.jpg")
-        val agentSelection = SpherePostProcessingAgent().select(
-            sessionDirectory = sessionDirectory,
-            finalFile = finalFile,
-            candidates = listOf(
-                SpherePostProcessingAgent.Candidate("REFERENCE_SEAM_FEATHER", pdiFile, feathered.pixels),
-            ),
-            labels = labels,
-            lowWidth = lowW,
-            lowHeight = lowH,
+        val microHolesFilled = SphereMultiBandBlender.fillMicroHoles(
+            pixels = feathered.pixels,
             covered = feathered.covered,
             width = width,
             height = height,
         )
-        // Os nomes antigos continuam disponíveis para consumidores legados,
-        // mas agora apontam para a versão escolhida pelo agente.
-        finalFile.inputStream().use { input -> blendFile.outputStream().use { input.copyTo(it) } }
-        finalFile.inputStream().use { input -> maxFile.outputStream().use { input.copyTo(it) } }
-        writeGpano(finalFile, width, height)
-
+        // Mede cobertura fotográfica real antes do preenchimento sintético do nadir.
         val coverage = feathered.covered.count { it }.toDouble() / (width * height) * 100.0
+        val nadirPatch = SphereNadirPatcher.apply(
+            pixels = feathered.pixels,
+            covered = feathered.covered,
+            width = width,
+            height = height,
+        )
+
+        progress?.invoke("encoding", 0.90)
+        val finalFile = File(sessionDirectory, "panorama.jpg")
+        val finalBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        finalBitmap.setPixels(feathered.pixels, 0, width, 0, 0, width, height)
+        finalFile.outputStream().use { finalBitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        finalBitmap.recycle()
+        writeGpano(finalFile, width, height)
+        progress?.invoke("done", 1.0)
+
+        val warnings = emptyList<String>()
         val report = JSONObject()
             .put("method", "codigo_algoritmo_sphere360_reference")
+            .put("nativeCoreVersion", SphereNativeCore.version)
             .put("requestedComposition", requested)
-            .put("executedComposition", "ICM_COLOR_GRAD_APPROX_PLUS_SEAM_FEATHER_4K")
-            .put("agentSelectedStrategy", agentSelection.selected.id)
-            .put("agentReportPath", agentSelection.reportFile.path)
+            .put("executedComposition", "GRAPHCUT_FLOW_VIGNETTE_MULTIBAND_RGB_LINEAR_4K")
             .put("algorithmSource", "codigo_algoritmo_sphere360/pipeline_panorama_360_kotlin_referencia.py")
-            .put("pdiSource", "overlap_seam_feather_4k")
+            .put("pdiSource", "graphcut_dis_flow_vignette_multiband_laplacian_4k")
             .put("fallbackUsed", false)
             .put("photosProcessed", frames.size)
             .put("width", width).put("height", height)
             .put("projectedPixelPercent", coverage)
             .put("uncoveredPixelPercent", 100.0 - coverage)
             .put("lowResolution", "${lowW}x${lowH}")
-            .put("exposureGains", gains.toList())
+            .put("exposureGains", gains.map { it.g })
+            .put("vignetteC1", vignette.c1)
+            .put("vignetteC2", vignette.c2)
+            .put("seamFlowApplied", seamFlow != null && seamFlow.activePixels > 0)
+            .put("seamFlowActivePixels", seamFlow?.activePixels ?: 0)
+            .put("microHolesFilled", microHolesFilled)
+            .put("nadirPatchApplied", nadirPatch.applied)
+            .put("nadirPatchDegrees", nadirPatch.patchDegrees)
             .put("gpano", true)
-            .put("warnings", listOf("DpSeamFinder COLOR_GRAD exato do OpenCV não está incluído; labels usam ICM determinístico compatível com a especificação de referência."))
+            .put("warnings", warnings)
             .put("pose_refinement", poseReport(poseResult, refinementMode, frames.size))
         val reportFile = File(sessionDirectory, "composition_report.json")
         reportFile.writeText(report.toString(2))
-        File(sessionDirectory, "panorama_report.json").writeText(report.toString(2))
         return mapOf(
-            "path" to finalFile.path, "maxPath" to maxFile.path,
+            "path" to finalFile.path,
             "width" to width, "height" to height,
             "coveragePercent" to coverage, "reportPath" to reportFile.path,
-            "warnings" to listOf("DpSeamFinder COLOR_GRAD exato do OpenCV não está incluído; labels usam ICM determinístico compatível com a especificação de referência."),
+            "warnings" to warnings,
         )
     }
+
+    data class RgbGain(val r: Double, val g: Double, val b: Double)
+    private data class LowStageResult(
+        val labels: IntArray,
+        val gains: List<RgbGain>,
+        val vignette: SphereVignetteCalibrator.VignetteModel,
+        val seamBand: SeamBand,
+        val seamFlow: SphereSeamFlowAligner.FlowField?,
+        val multiBandLow: Triple<FloatArray, FloatArray, FloatArray>,
+    )
 
     /**
      * Mantém as projeções em baixa resolução isoladas neste escopo para que a
      * memória seja liberada pelo GC antes de alocar o buffer 4K em composeHigh().
+     * Calcula Graph-Cut seam labels, ganhos globais RGB, vinheta radial conjunta
+     * (Goldman 2010), fluxo elástico DIS na faixa de emenda (Kroeger et al. 2016)
+     * e pirâmide Multi-Band de 5 níveis com contorno esférico.
      */
-    private fun computeSeamLabelsAndGains(
+    private fun computeSeamLabelsGainsAndMultiBand(
         frames: List<Frame>,
         lowW: Int,
         lowH: Int,
-    ): Pair<IntArray, DoubleArray> {
+        seamRadius: Int,
+    ): LowStageResult {
         val low = frames.map { project(it, lowW, lowH) }
         val labels = seamLabels(low, lowW, lowH)
-        val gains = exposureGains(low, frames.size)
-        return labels to gains
+        val gains = exposureGainsRgb(low, frames.size)
+        val vignette = estimateRadialVignette(low, gains)
+        val seamBand = computeSeamBand(labels, lowW, lowH, radius = seamRadius)
+        val seamFlow = estimateSeamFlow(low, labels, seamBand, gains, lowW, lowH)
+
+        val blender = SphereMultiBandBlender(lowW, lowH, levels = 5)
+        val n = lowW * lowH
+        val linR = FloatArray(n)
+        val linG = FloatArray(n)
+        val linB = FloatArray(n)
+        val seamW = FloatArray(n)
+        for (i in low.indices) {
+            val proj = low[i]
+            val gain = gains[i]
+            val gr = gain.r.toFloat()
+            val gg = gain.g.toFloat()
+            val gb = gain.b.toFloat()
+            for (p in 0 until n) {
+                if (proj.valid[p]) {
+                    val c = proj.pixels[p]
+                    val vig = if (vignette.isNeutral) 1f else vignette.inverseGain(proj.rSquared[p].toDouble()).toFloat()
+                    linR[p] = (SRGB_TO_LINEAR[(c shr 16) and 0xff] * gr * vig).coerceIn(0f, 1f)
+                    linG[p] = (SRGB_TO_LINEAR[(c shr 8) and 0xff] * gg * vig).coerceIn(0f, 1f)
+                    linB[p] = (SRGB_TO_LINEAR[c and 0xff] * gb * vig).coerceIn(0f, 1f)
+                    seamW[p] = if (labels[p] == i) 1f else 0f
+                } else {
+                    linR[p] = 0f
+                    linG[p] = 0f
+                    linB[p] = 0f
+                    seamW[p] = 0f
+                }
+            }
+            blender.feed(linR, linG, linB, proj.valid, seamW)
+        }
+        val multiBandLow = blender.blend()
+        return LowStageResult(labels, gains, vignette, seamBand, seamFlow, multiBandLow)
+    }
+
+    private fun estimateSeamFlow(
+        low: List<LowProjection>,
+        labels: IntArray,
+        seamBand: SeamBand,
+        gains: List<RgbGain>,
+        lowW: Int,
+        lowH: Int,
+    ): SphereSeamFlowAligner.FlowField? {
+        val n = lowW * lowH
+        val primaryLuma = ByteArray(n)
+        val secondaryLuma = ByteArray(n)
+        val inBand = BooleanArray(n)
+        for (p in 0 until n) {
+            val owner = labels[p]
+            if (owner !in low.indices || !low[owner].valid[p]) continue
+            val pLuma = (luminance(low[owner].pixels[p]) * gains[owner].g).toInt().coerceIn(0, 255).toByte()
+            primaryLuma[p] = pLuma
+            val neigh = seamBand.neighborLabel[p]
+            if (seamBand.neighborWeight[p] > 0f && neigh in low.indices && low[neigh].valid[p]) {
+                secondaryLuma[p] = (luminance(low[neigh].pixels[p]) * gains[neigh].g).toInt().coerceIn(0, 255).toByte()
+                inBand[p] = true
+            } else {
+                secondaryLuma[p] = pLuma
+            }
+        }
+        return SphereSeamFlowAligner.estimate(primaryLuma, secondaryLuma, inBand, lowW, lowH)
+    }
+
+    private fun estimateRadialVignette(
+        projected: List<LowProjection>,
+        gains: List<RgbGain>,
+    ): SphereVignetteCalibrator.VignetteModel {
+        val samples = ArrayList<SphereVignetteCalibrator.Sample>(2048)
+        for (i in projected.indices) {
+            val first = projected[i]
+            val gFirst = gains[i].g
+            for (j in i + 1 until projected.size) {
+                val second = projected[j]
+                val gSecond = gains[j].g
+                for (p in first.pixels.indices step 13) {
+                    if (!first.valid[p] || !second.valid[p]) continue
+                    val r2a = first.rSquared[p].toDouble()
+                    val r2b = second.rSquared[p].toDouble()
+                    if (abs(r2a - r2b) < 0.08) continue
+                    val aSrgb = luminance(first.pixels[p])
+                    val bSrgb = luminance(second.pixels[p])
+                    if (aSrgb !in 30.0..220.0 || bSrgb !in 30.0..220.0) continue
+                    val aLin = linearLuminance(first.pixels[p]) * gFirst
+                    val bLin = linearLuminance(second.pixels[p]) * gSecond
+                    samples += SphereVignetteCalibrator.Sample(
+                        logRatioCorrected = SphereVignetteCalibrator.safeLogRatio(aLin, bLin),
+                        r2First = r2a,
+                        r2Second = r2b,
+                    )
+                }
+            }
+        }
+        return SphereVignetteCalibrator.estimate(samples)
     }
 
     private fun poseReport(
@@ -181,8 +342,9 @@ internal class SphereReferencePanoramaGenerator {
             .put("processing_time_ms", result.elapsedMs)
             .put("fallback_reason", result.fallbackReason ?: JSONObject.NULL)
             .put("matching_strategy", result.strategy)
-            .put("optimization_strategy", "weighted_rotation_graph_gauss_seidel_sensor_regularization")
-            .put("rejection_criteria", "ratio_test,min_matches,min_inliers,RANSAC_angular_threshold,sensor_deviation_limit,max_correction_limit")
+            .put("focal_scale", result.focalScale)
+            .put("optimization_strategy", "joint_lm_huber_rotation_focal_ba_horizon_leveling")
+            .put("rejection_criteria", "ratio_test,min_matches,min_inliers,brown_lowe_probabilistic_filter,2pt_RANSAC_angular_threshold,sensor_deviation_limit,max_correction_limit")
             .put("frames", result.frameReports.map { report ->
                 mapOf(
                     "index" to report.index,
@@ -204,9 +366,10 @@ internal class SphereReferencePanoramaGenerator {
         val pixels = IntArray(width * height)
         val valid = BooleanArray(width * height)
         val score = FloatArray(width * height) { -1f }
+        val rSquared = FloatArray(width * height)
         val q = frame.quaternion.conjugate()
-        val lonCos = DoubleArray(width) { cos(2.0 * PI * (it + .5) / width - PI) }
-        val lonSin = DoubleArray(width) { sin(2.0 * PI * (it + .5) / width - PI) }
+        val lonCos = DoubleArray(width) { cos(PI - 2.0 * PI * (it + .5) / width) }
+        val lonSin = DoubleArray(width) { sin(PI - 2.0 * PI * (it + .5) / width) }
         for (y in 0 until height) {
             val lat = PI / 2 - PI * (y + .5) / height
             val cl = cos(lat)
@@ -216,8 +379,9 @@ internal class SphereReferencePanoramaGenerator {
                 val local = q.rotate(cl * lonCos[x], cl * lonSin[x], sl)
                 val depth = -local.z
                 if (depth <= 1e-4) continue
-                val u = frame.k.cx + frame.k.fx * local.x / depth
-                val v = frame.k.cy - frame.k.fy * local.y / depth
+                val (xd, yd) = frame.k.distortNormalized(local.x / depth, -local.y / depth)
+                val u = frame.k.cx + frame.k.fx * xd
+                val v = frame.k.cy + frame.k.fy * yd
                 if (u < .5 || v < .5 || u >= bitmapW - 1.5 || v >= bitmapH - 1.5) continue
                 val index = rowOffset + x
                 pixels[index] = sample(bitmapPixels, bitmapW, u, v)
@@ -225,20 +389,28 @@ internal class SphereReferencePanoramaGenerator {
                 val nx = abs((u - frame.k.cx) / max(frame.k.cx, 1.0))
                 val ny = abs((v - frame.k.cy) / max(frame.k.cy, 1.0))
                 score[index] = sqrt(max(1.0 - nx, 0.0) * max(1.0 - ny, 0.0)).toFloat()
+                rSquared[index] = ((nx * nx + ny * ny) * 0.5).coerceIn(0.0, 1.0).toFloat()
             }
         }
-        return LowProjection(pixels, valid, score)
+        return LowProjection(pixels, valid, score, rSquared)
     }
 
     private fun seamLabels(projected: List<LowProjection>, width: Int, height: Int): IntArray {
-        // Coarse pass (4x downsampled) uses priority-queue region growing that
-        // traverses high-contrast/parallax objects rapidly so seams meet in
-        // smooth, low-disagreement areas (floor, walls, ceiling).
+        // Coarse pass (4x downsampled): inicialização por Dijkstra multi-source
+        // seguida de otimização global Graph-Cut α-expansion com wrap 360°.
         val coarseW = max(16, width / 4)
         val coarseH = max(8, height / 4)
         val coarseProjected = projected.map { downsampleProjection(it, width, height, coarseW, coarseH) }
-        val coarseLabels = computeCoarseSeamLabels(coarseProjected, coarseW, coarseH)
-        refineSeamLabels(coarseProjected, coarseLabels, coarseW, coarseH, iterations = 4)
+        val initialCoarseLabels = computeCoarseSeamLabels(coarseProjected, coarseW, coarseH)
+        val coarseGradients = coarseProjected.map { computeGradientMap(it, coarseW, coarseH) }
+        val coarseLabels = SphereGraphCutSeamFinder.findSeams(
+            projected = coarseProjected,
+            gradients = coarseGradients,
+            initialLabels = initialCoarseLabels,
+            width = coarseW,
+            height = coarseH,
+            cycles = 2,
+        )
 
         val labels = IntArray(width * height) { -1 }
         for (y in 0 until height) {
@@ -511,28 +683,66 @@ internal class SphereReferencePanoramaGenerator {
         return grad
     }
 
-    private fun exposureGains(projected: List<LowProjection>, count: Int): DoubleArray {
-        val pairLogRatios = ArrayList<Triple<Int, Int, Double>>()
+    private fun exposureGainsRgb(projected: List<LowProjection>, count: Int): List<RgbGain> {
+        val lumaPairs = ArrayList<Triple<Int, Int, Double>>()
+        val rPairs = ArrayList<Triple<Int, Int, Double>>()
+        val gPairs = ArrayList<Triple<Int, Int, Double>>()
+        val bPairs = ArrayList<Triple<Int, Int, Double>>()
         for (i in 0 until count) {
             val first = projected[i]
             for (j in i + 1 until count) {
                 val second = projected[j]
-                val values = ArrayList<Double>()
+                val lumaVals = ArrayList<Double>()
+                val rVals = ArrayList<Double>()
+                val gVals = ArrayList<Double>()
+                val bVals = ArrayList<Double>()
                 for (p in first.pixels.indices step 7) {
                     if (!first.valid[p] || !second.valid[p]) continue
-                    val a = luminance(first.pixels[p]).coerceAtLeast(1.0)
-                    val b = luminance(second.pixels[p]).coerceAtLeast(1.0)
-                    if (a in 30.0..210.0 && b in 30.0..210.0) {
-                        values += kotlin.math.ln(a / b)
+                    val ca = first.pixels[p]
+                    val cb = second.pixels[p]
+                    val aSrgb = luminance(ca)
+                    val bSrgb = luminance(cb)
+                    if (aSrgb in 25.0..225.0 && bSrgb in 25.0..225.0) {
+                        val aLin = linearLuminance(ca).coerceAtLeast(1e-5)
+                        val bLin = linearLuminance(cb).coerceAtLeast(1e-5)
+                        lumaVals += kotlin.math.ln(aLin / bLin)
+                        val ar = SRGB_TO_LINEAR[(ca shr 16) and 0xff].toDouble().coerceAtLeast(1e-4)
+                        val ag = SRGB_TO_LINEAR[(ca shr 8) and 0xff].toDouble().coerceAtLeast(1e-4)
+                        val ab = SRGB_TO_LINEAR[ca and 0xff].toDouble().coerceAtLeast(1e-4)
+                        val br = SRGB_TO_LINEAR[(cb shr 16) and 0xff].toDouble().coerceAtLeast(1e-4)
+                        val bg = SRGB_TO_LINEAR[(cb shr 8) and 0xff].toDouble().coerceAtLeast(1e-4)
+                        val bb = SRGB_TO_LINEAR[cb and 0xff].toDouble().coerceAtLeast(1e-4)
+                        rVals += kotlin.math.ln(ar / br)
+                        gVals += kotlin.math.ln(ag / bg)
+                        bVals += kotlin.math.ln(ab / bb)
                     }
                 }
-                if (values.size >= 32) {
-                    values.sort()
-                    pairLogRatios += Triple(i, j, values[values.size / 2])
+                if (lumaVals.size >= 32) {
+                    val mid = lumaVals.size / 2
+                    lumaVals.sort(); rVals.sort(); gVals.sort(); bVals.sort()
+                    lumaPairs += Triple(i, j, lumaVals[mid])
+                    rPairs += Triple(i, j, rVals[mid])
+                    gPairs += Triple(i, j, gVals[mid])
+                    bPairs += Triple(i, j, bVals[mid])
                 }
             }
         }
-        return solveGlobalExposureGains(count, pairLogRatios)
+        val baseGains = solveGlobalExposureGains(count, lumaPairs)
+        val rGains = solveGlobalExposureGains(count, rPairs)
+        val gGains = solveGlobalExposureGains(count, gPairs)
+        val bGains = solveGlobalExposureGains(count, bPairs)
+        // Regulariza o desvio cromático de cada canal em torno do ganho de
+        // luminância (±14%) para corrigir variações de AWB sem distorcer matizes.
+        return List(count) { i ->
+            val base = baseGains[i]
+            val lo = (base * 0.86).coerceAtLeast(0.75)
+            val hi = (base * 1.14).coerceAtMost(1.33)
+            RgbGain(
+                r = rGains[i].coerceIn(lo, hi),
+                g = gGains[i].coerceIn(lo, hi),
+                b = bGains[i].coerceIn(lo, hi),
+            )
+        }
     }
 
     private data class SeamBand(
@@ -619,19 +829,22 @@ internal class SphereReferencePanoramaGenerator {
     private fun composeHigh(
         frames: List<Frame>,
         labels: IntArray,
-        gains: DoubleArray,
+        gains: List<RgbGain>,
+        vignette: SphereVignetteCalibrator.VignetteModel,
         width: Int,
         height: Int,
         lowW: Int,
         lowH: Int,
         seamBand: SeamBand?,
+        seamFlow: SphereSeamFlowAligner.FlowField? = null,
+        multiBandLow: Triple<FloatArray, FloatArray, FloatArray>? = null,
     ): Composed {
         val out = IntArray(width * height)
         val covered = BooleanArray(width * height)
         val secondary = if (seamBand != null) IntArray(width * height) else null
         val secondaryValid = if (seamBand != null) BooleanArray(width * height) else null
-        val lonCos = DoubleArray(width) { cos(2.0 * PI * (it + .5) / width - PI) }
-        val lonSin = DoubleArray(width) { sin(2.0 * PI * (it + .5) / width - PI) }
+        val lonCos = DoubleArray(width) { cos(PI - 2.0 * PI * (it + .5) / width) }
+        val lonSin = DoubleArray(width) { sin(PI - 2.0 * PI * (it + .5) / width) }
         val latCos = DoubleArray(height) { cos(PI / 2 - PI * (it + .5) / height) }
         val latSin = DoubleArray(height) { sin(PI / 2 - PI * (it + .5) / height) }
 
@@ -657,10 +870,16 @@ internal class SphereReferencePanoramaGenerator {
                     val local = q.rotate(cl * lonCos[x], cl * lonSin[x], sl)
                     val depth = -local.z
                     if (depth <= 1e-4) continue
-                    val u = frame.k.cx + frame.k.fx * local.x / depth
-                    val v = frame.k.cy - frame.k.fy * local.y / depth
+                    val (xd, yd) = frame.k.distortNormalized(local.x / depth, -local.y / depth)
+                    val u = frame.k.cx + frame.k.fx * xd
+                    val v = frame.k.cy + frame.k.fy * yd
                     if (u < .5 || v < .5 || u >= bitmapW - 1.5 || v >= bitmapH - 1.5) continue
-                    val color = applyGain(sample(bitmapPixels, bitmapW, u, v), gain)
+                    val vig = if (vignette.isNeutral) 1.0 else {
+                        val nx = (u - frame.k.cx) / max(frame.k.cx, 1.0)
+                        val ny = (v - frame.k.cy) / max(frame.k.cy, 1.0)
+                        vignette.inverseGain((nx * nx + ny * ny) * 0.5)
+                    }
+                    val color = applyGain(sample(bitmapPixels, bitmapW, u, v), gain, vig)
                     val p = outRow + x
                     if (isPrimary) {
                         out[p] = color
@@ -673,16 +892,33 @@ internal class SphereReferencePanoramaGenerator {
             }
         }
         if (seamBand != null && secondary != null && secondaryValid != null) {
+            val scaleX = width.toFloat() / lowW.toFloat()
+            val scaleY = height.toFloat() / lowH.toFloat()
             for (y in 0 until height) {
                 val lowRow = min(lowH - 1, y * lowH / height) * lowW
                 val outRow = y * width
                 for (x in 0 until width) {
                     val p = outRow + x
                     if (!covered[p] || !secondaryValid[p]) continue
-                    val w = seamBand.neighborWeight[lowRow + min(lowW - 1, x * lowW / width)]
+                    val lp = lowRow + min(lowW - 1, x * lowW / width)
+                    val w = seamBand.neighborWeight[lp]
                     if (w <= 0f) continue
                     val a = out[p]
-                    val b = secondary[p]
+                    val b = if (seamFlow != null) {
+                        SphereSeamFlowAligner.sampleWarpedSecondary(
+                            secondary = secondary,
+                            secondaryValid = secondaryValid,
+                            width = width,
+                            height = height,
+                            x = x,
+                            y = y,
+                            dxHigh = seamFlow.dx[lp] * scaleX,
+                            dyHigh = seamFlow.dy[lp] * scaleY,
+                            fallbackColor = secondary[p],
+                        )
+                    } else {
+                        secondary[p]
+                    }
                     // Color-gated feathering: blend smoothly across matching surfaces
                     // (floor, walls, ceiling), but suppress transparency where parallax
                     // causes strong disagreement (monitors, keyboards, people) to avoid ghosting.
@@ -691,44 +927,194 @@ internal class SphereReferencePanoramaGenerator {
                     val effectiveW = w * gate
                     if (effectiveW <= 0f) continue
                     val inv = 1f - effectiveW
-                    val r = (((a shr 16) and 0xff) * inv + ((b shr 16) and 0xff) * effectiveW).toInt().coerceIn(0, 255)
-                    val g = (((a shr 8) and 0xff) * inv + ((b shr 8) and 0xff) * effectiveW).toInt().coerceIn(0, 255)
-                    val bl = ((a and 0xff) * inv + (b and 0xff) * effectiveW).toInt().coerceIn(0, 255)
-                    out[p] = (0xff shl 24) or (r shl 16) or (g shl 8) or bl
+                    // Blending em espaço linear (sRGB -> linear -> sRGB) para evitar
+                    // escurecimento artificial e desvios de saturação nas emendas.
+                    val rLin = SRGB_TO_LINEAR[(a shr 16) and 0xff] * inv + SRGB_TO_LINEAR[(b shr 16) and 0xff] * effectiveW
+                    val gLin = SRGB_TO_LINEAR[(a shr 8) and 0xff] * inv + SRGB_TO_LINEAR[(b shr 8) and 0xff] * effectiveW
+                    val bLin = SRGB_TO_LINEAR[a and 0xff] * inv + SRGB_TO_LINEAR[b and 0xff] * effectiveW
+                    out[p] = (0xff shl 24) or (linearToSrgbByte(rLin) shl 16) or (linearToSrgbByte(gLin) shl 8) or linearToSrgbByte(bLin)
                 }
             }
         }
         // Revalidação igual à referência: labels podem perder pixels nas
-        // bordas após o upsample. Preenche somente com outra fonte válida.
-        for ((i, frame) in frames.withIndex()) {
-            if (covered.all { it }) break
-            val bitmap = loadOrientedBitmap(frame.path)
-            val bitmapW = bitmap.width
-            val bitmapH = bitmap.height
-            val bitmapPixels = IntArray(bitmapW * bitmapH)
-            bitmap.getPixels(bitmapPixels, 0, bitmapW, 0, 0, bitmapW, bitmapH)
-            bitmap.recycle()
-            val q = frame.quaternion.conjugate()
-            val gain = gains[i]
-            for (y in 0 until height) {
-                val cl = latCos[y]
-                val sl = latSin[y]
-                val outRow = y * width
-                for (x in 0 until width) {
-                    val p = outRow + x
-                    if (covered[p]) continue
-                    val local = q.rotate(cl * lonCos[x], cl * lonSin[x], sl)
-                    val depth = -local.z
-                    if (depth <= 1e-4) continue
-                    val u = frame.k.cx + frame.k.fx * local.x / depth
-                    val v = frame.k.cy - frame.k.fy * local.y / depth
-                    if (u < .5 || v < .5 || u >= bitmapW - 1.5 || v >= bitmapH - 1.5) continue
-                    out[p] = applyGain(sample(bitmapPixels, bitmapW, u, v), gain)
-                    covered[p] = true
+        // bordas após o upsample. Só decodifica novamente se houver pixels
+        // com label válido que ficaram descobertos (evita re-decodificar tudo
+        // quando o único trecho descoberto é o nadir).
+        var hasMissedLabeledPixels = false
+        for (y in 0 until height) {
+            val lowRow = min(lowH - 1, y * lowH / height) * lowW
+            val outRow = y * width
+            for (x in 0 until width) {
+                if (!covered[outRow + x] && labels[lowRow + min(lowW - 1, x * lowW / width)] >= 0) {
+                    hasMissedLabeledPixels = true
+                    break
+                }
+            }
+            if (hasMissedLabeledPixels) break
+        }
+        if (hasMissedLabeledPixels) {
+            for ((i, frame) in frames.withIndex()) {
+                var stillMissing = false
+                for (y in 0 until height) {
+                    val lowRow = min(lowH - 1, y * lowH / height) * lowW
+                    val outRow = y * width
+                    for (x in 0 until width) {
+                        if (!covered[outRow + x] && labels[lowRow + min(lowW - 1, x * lowW / width)] >= 0) {
+                            stillMissing = true
+                            break
+                        }
+                    }
+                    if (stillMissing) break
+                }
+                if (!stillMissing) break
+                val bitmap = loadOrientedBitmap(frame.path)
+                val bitmapW = bitmap.width
+                val bitmapH = bitmap.height
+                val bitmapPixels = IntArray(bitmapW * bitmapH)
+                bitmap.getPixels(bitmapPixels, 0, bitmapW, 0, 0, bitmapW, bitmapH)
+                bitmap.recycle()
+                val q = frame.quaternion.conjugate()
+                val gain = gains[i]
+                for (y in 0 until height) {
+                    val cl = latCos[y]
+                    val sl = latSin[y]
+                    val outRow = y * width
+                    for (x in 0 until width) {
+                        val p = outRow + x
+                        if (covered[p]) continue
+                        val local = q.rotate(cl * lonCos[x], cl * lonSin[x], sl)
+                        val depth = -local.z
+                        if (depth <= 1e-4) continue
+                        val (xd, yd) = frame.k.distortNormalized(local.x / depth, -local.y / depth)
+                        val u = frame.k.cx + frame.k.fx * xd
+                        val v = frame.k.cy + frame.k.fy * yd
+                        if (u < .5 || v < .5 || u >= bitmapW - 1.5 || v >= bitmapH - 1.5) continue
+                        out[p] = applyGain(sample(bitmapPixels, bitmapW, u, v), gain)
+                        covered[p] = true
+                    }
                 }
             }
         }
+        // Recombinação Multi-Band (Burt & Adelson): preserva 100% da alta
+        // frequência 4K e substitui apenas a iluminação de média/baixa
+        // frequência pelo resultado suave da pirâmide Laplaciana.
+        if (multiBandLow != null) {
+            applyMultiBandLowFrequencyCorrection(
+                pixels = out,
+                covered = covered,
+                width = width,
+                height = height,
+                lowW = lowW,
+                lowH = lowH,
+                multiBandLow = multiBandLow,
+            )
+        }
         return Composed(out, covered)
+    }
+
+    private fun applyMultiBandLowFrequencyCorrection(
+        pixels: IntArray,
+        covered: BooleanArray,
+        width: Int,
+        height: Int,
+        lowW: Int,
+        lowH: Int,
+        multiBandLow: Triple<FloatArray, FloatArray, FloatArray>,
+    ) {
+        val lowCount = lowW * lowH
+        val sumR = FloatArray(lowCount)
+        val sumG = FloatArray(lowCount)
+        val sumB = FloatArray(lowCount)
+        val cnt = IntArray(lowCount)
+        for (y in 0 until height) {
+            val lowRow = min(lowH - 1, y * lowH / height) * lowW
+            val outRow = y * width
+            for (x in 0 until width) {
+                val p = outRow + x
+                if (!covered[p]) continue
+                val lp = lowRow + min(lowW - 1, x * lowW / width)
+                val c = pixels[p]
+                sumR[lp] += SRGB_TO_LINEAR[(c shr 16) and 0xff]
+                sumG[lp] += SRGB_TO_LINEAR[(c shr 8) and 0xff]
+                sumB[lp] += SRGB_TO_LINEAR[c and 0xff]
+                cnt[lp]++
+            }
+        }
+        val (mbR, mbG, mbB) = multiBandLow
+        // Correção fotométrica multiplicativa regularizada (Brown & Lowe, 2007):
+        // diferenças de exposição em espaço linear são multiplicativas (I' = g*I),
+        // evitando manchas cinzas lavadas ou pretas em regiões sombreadas.
+        val eps = 0.02f
+        val ratioR = FloatArray(lowCount) { 1f }
+        val ratioG = FloatArray(lowCount) { 1f }
+        val ratioB = FloatArray(lowCount) { 1f }
+        for (lp in 0 until lowCount) {
+            if (cnt[lp] > 0) {
+                val inv = 1f / cnt[lp]
+                val curR = sumR[lp] * inv
+                val curG = sumG[lp] * inv
+                val curB = sumB[lp] * inv
+                ratioR[lp] = ((mbR[lp] + eps) / (curR + eps)).coerceIn(0.75f, 1.33f)
+                ratioG[lp] = ((mbG[lp] + eps) / (curG + eps)).coerceIn(0.75f, 1.33f)
+                ratioB[lp] = ((mbB[lp] + eps) / (curB + eps)).coerceIn(0.75f, 1.33f)
+            }
+        }
+        // Suaviza o campo de ganho multiplicativo em baixa resolução para garantir
+        // transição contínua (wrap horizontal 360°) antes de aplicar em 4K.
+        val smoothR = SphereMultiBandBlender.upsample(
+            SphereMultiBandBlender.downsample(ratioR, lowW, lowH, max(2, lowW / 2), max(2, lowH / 2)),
+            max(2, lowW / 2),
+            max(2, lowH / 2),
+            lowW,
+            lowH,
+        )
+        val smoothG = SphereMultiBandBlender.upsample(
+            SphereMultiBandBlender.downsample(ratioG, lowW, lowH, max(2, lowW / 2), max(2, lowH / 2)),
+            max(2, lowW / 2),
+            max(2, lowH / 2),
+            lowW,
+            lowH,
+        )
+        val smoothB = SphereMultiBandBlender.upsample(
+            SphereMultiBandBlender.downsample(ratioB, lowW, lowH, max(2, lowW / 2), max(2, lowH / 2)),
+            max(2, lowW / 2),
+            max(2, lowH / 2),
+            lowW,
+            lowH,
+        )
+        val scaleX = lowW.toFloat() / width.toFloat()
+        val scaleY = lowH.toFloat() / height.toFloat()
+        for (y in 0 until height) {
+            val fy = ((y + 0.5f) * scaleY - 0.5f).coerceIn(0f, (lowH - 1).toFloat())
+            val y0 = fy.toInt()
+            val y1 = min(lowH - 1, y0 + 1)
+            val wy = fy - y0
+            val row0 = y0 * lowW
+            val row1 = y1 * lowW
+            val outRow = y * width
+            for (x in 0 until width) {
+                val p = outRow + x
+                if (!covered[p]) continue
+                var fx = (x + 0.5f) * scaleX - 0.5f
+                if (fx < 0f) fx += lowW
+                val x0 = fx.toInt() % lowW
+                val x1 = (x0 + 1) % lowW
+                val wx = fx - fx.toInt()
+                val i00 = row0 + x0; val i10 = row0 + x1
+                val i01 = row1 + x0; val i11 = row1 + x1
+                val gR = (smoothR[i00] + (smoothR[i10] - smoothR[i00]) * wx) * (1f - wy) +
+                    (smoothR[i01] + (smoothR[i11] - smoothR[i01]) * wx) * wy
+                val gG = (smoothG[i00] + (smoothG[i10] - smoothG[i00]) * wx) * (1f - wy) +
+                    (smoothG[i01] + (smoothG[i11] - smoothG[i01]) * wx) * wy
+                val gB = (smoothB[i00] + (smoothB[i10] - smoothB[i00]) * wx) * (1f - wy) +
+                    (smoothB[i01] + (smoothB[i11] - smoothB[i01]) * wx) * wy
+                val c = pixels[p]
+                val rOut = linearToSrgbByte(SRGB_TO_LINEAR[(c shr 16) and 0xff] * gR)
+                val gOut = linearToSrgbByte(SRGB_TO_LINEAR[(c shr 8) and 0xff] * gG)
+                val bOut = linearToSrgbByte(SRGB_TO_LINEAR[c and 0xff] * gB)
+                pixels[p] = (0xff shl 24) or (rOut shl 16) or (gOut shl 8) or bOut
+            }
+        }
     }
 
     /** Separable GaussianBlur with periodic X and clamped Y, matching the
@@ -769,7 +1155,20 @@ internal class SphereReferencePanoramaGenerator {
         val bl = ((a and 0xff) * w00 + (b and 0xff) * w10 + (c and 0xff) * w01 + (d and 0xff) * w11).toInt().coerceIn(0, 255)
         return (0xff shl 24) or (r shl 16) or (g shl 8) or bl
     }
-    private fun applyGain(color: Int, gain: Double)=Color.rgb((Color.red(color)*gain).toInt().coerceIn(0,255),(Color.green(color)*gain).toInt().coerceIn(0,255),(Color.blue(color)*gain).toInt().coerceIn(0,255))
+    private fun applyGain(color: Int, gain: RgbGain, radialScale: Double = 1.0): Int {
+        val gr = (gain.r * radialScale).toFloat()
+        val gg = (gain.g * radialScale).toFloat()
+        val gb = (gain.b * radialScale).toFloat()
+        if (abs(gr - 1f) < 1e-4f && abs(gg - 1f) < 1e-4f && abs(gb - 1f) < 1e-4f) return color
+        val r = linearToSrgbByte(SRGB_TO_LINEAR[(color shr 16) and 0xff] * gr)
+        val g = linearToSrgbByte(SRGB_TO_LINEAR[(color shr 8) and 0xff] * gg)
+        val b = linearToSrgbByte(SRGB_TO_LINEAR[color and 0xff] * gb)
+        return (0xff shl 24) or (r shl 16) or (g shl 8) or b
+    }
+    private fun linearLuminance(color: Int): Double =
+        0.2126 * SRGB_TO_LINEAR[(color shr 16) and 0xff] +
+            0.7152 * SRGB_TO_LINEAR[(color shr 8) and 0xff] +
+            0.0722 * SRGB_TO_LINEAR[color and 0xff]
     private fun luminance(color: Int) =
         .299 * ((color shr 16) and 0xff) + .587 * ((color shr 8) and 0xff) + .114 * (color and 0xff)
     private fun colorDistance(a: Int, b: Int): Float {
@@ -782,21 +1181,38 @@ internal class SphereReferencePanoramaGenerator {
     private fun intrinsics(
         session: JSONObject,
         calibration: JSONObject?,
-        bitmap: Bitmap,
+        imageWidth: Int,
+        imageHeight: Int,
         imageFile: File,
     ): K {
         val raw = calibration?.optJSONArray("intrinsicCalibration")
         if (raw == null || raw.length() < 4) {
+            // Sensores CMOS têm pixels quadrados (fx == fy). Quando o preview
+            // e o JPEG têm aspect ratios diferentes (ex.: preview 9:16 vs JPEG
+            // 3:4), horizontalFov pode vir recortado enquanto verticalFov (lado
+            // maior em retrato) permanece fiel ao sensor. Usar fy para ambos os
+            // eixos evita distorção anisotrópica entre fotos vizinhas.
+            val fy = imageHeight / (2 * kotlin.math.tan(Math.toRadians(session.getDouble("verticalFov") / 2)))
+            val fxFromSession = imageWidth / (2 * kotlin.math.tan(Math.toRadians(session.getDouble("horizontalFov") / 2)))
+            val fx = if (abs(fxFromSession - fy) / max(fy, 1.0) > 0.03) fy else fxFromSession
             return K(
-                bitmap.width / (2 * kotlin.math.tan(Math.toRadians(session.getDouble("horizontalFov") / 2))),
-                bitmap.height / (2 * kotlin.math.tan(Math.toRadians(session.getDouble("verticalFov") / 2))),
-                (bitmap.width - 1) / 2.0,
-                (bitmap.height - 1) / 2.0,
+                fx,
+                fy,
+                (imageWidth - 1) / 2.0,
+                (imageHeight - 1) / 2.0,
             )
         }
 
-        var referenceWidth = calibration.optInt("jpegWidth", 0)
-        var referenceHeight = calibration.optInt("jpegHeight", 0)
+        // Android Camera2: LENS_INTRINSIC_CALIBRATION (fx, fy, cx, cy) é definido
+        // em pixels de PRE_CORRECTION_ACTIVE_ARRAY_SIZE / ACTIVE_ARRAY_SIZE, e não
+        // na resolução do JPEG de saída (que pode ter binning/crop/downscale).
+        var referenceWidth = 0
+        var referenceHeight = 0
+        val preCorrectionArray = calibration.optJSONArray("preCorrectionActiveArray")
+        if (preCorrectionArray != null && preCorrectionArray.length() >= 4) {
+            referenceWidth = preCorrectionArray.getInt(2) - preCorrectionArray.getInt(0)
+            referenceHeight = preCorrectionArray.getInt(3) - preCorrectionArray.getInt(1)
+        }
         if (referenceWidth <= 0 || referenceHeight <= 0) {
             val activeArray = calibration.optJSONArray("activeArray")
             if (activeArray != null && activeArray.length() >= 4) {
@@ -805,8 +1221,12 @@ internal class SphereReferencePanoramaGenerator {
             }
         }
         if (referenceWidth <= 0 || referenceHeight <= 0) {
-            referenceWidth = bitmap.width
-            referenceHeight = bitmap.height
+            referenceWidth = calibration.optInt("jpegWidth", 0)
+            referenceHeight = calibration.optInt("jpegHeight", 0)
+        }
+        if (referenceWidth <= 0 || referenceHeight <= 0) {
+            referenceWidth = imageWidth
+            referenceHeight = imageHeight
         }
 
         var fx = raw.getDouble(0)
@@ -818,7 +1238,7 @@ internal class SphereReferencePanoramaGenerator {
             ExifInterface.TAG_ORIENTATION,
             ExifInterface.ORIENTATION_NORMAL,
         )
-        val rotated = bitmap.width < bitmap.height && referenceWidth > referenceHeight
+        val rotated = imageWidth < imageHeight && referenceWidth > referenceHeight
         if (rotated) {
             val oldFx = fx
             val oldCx = cx
@@ -844,7 +1264,7 @@ internal class SphereReferencePanoramaGenerator {
         // CameraX may deliver a 16:9 JPEG from a 4:3 active array. Intrinsics
         // describe the full array, while the JPEG has already center-cropped
         // it. Apply that crop to the principal point before scaling to pixels.
-        val imageAspect = bitmap.width.toDouble() / bitmap.height
+        val imageAspect = imageWidth.toDouble() / imageHeight
         val referenceAspect = referenceWidth.toDouble() / referenceHeight
         if (referenceAspect > imageAspect) {
             val croppedWidth = referenceHeight * imageAspect
@@ -859,9 +1279,62 @@ internal class SphereReferencePanoramaGenerator {
         // Camera intrinsics are expressed in sensor/JPEG pixels. CameraX can
         // return a smaller JPEG than the active array, so scale focal lengths
         // and principal point to the decoded image before projecting it.
-        val scaleX = bitmap.width.toDouble() / referenceWidth
-        val scaleY = bitmap.height.toDouble() / referenceHeight
-        return K(fx * scaleX, fy * scaleY, cx * scaleX, cy * scaleY)
+        val scaleX = imageWidth.toDouble() / referenceWidth
+        val scaleY = imageHeight.toDouble() / referenceHeight
+        // Aplica Brown-Conrady em software apenas se o ISP do aparelho não
+        // aplicou correção de distorção em hardware (evita dupla undistortion).
+        val corrMode = calibration.optString("distortionCorrectionMode", "").uppercase()
+        val hwCorrected = corrMode.contains("HIGH_QUALITY") || corrMode.contains("FAST")
+        val distArr = if (!hwCorrected) calibration.optJSONArray("distortion") else null
+        val k1 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(0, 0.0) else 0.0
+        val k2 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(1, 0.0) else 0.0
+        val k3 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(2, 0.0) else 0.0
+        var p1 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(3, 0.0) else 0.0
+        var p2 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(4, 0.0) else 0.0
+        // Coeficientes radiais (k1, k2, k3) são invariantes à rotação, mas os
+        // tangenciais (p1, p2) trocam de eixo/sinal quando o sensor é rotacionado 90°/270°.
+        if (rotated) {
+            val oldP1 = p1
+            val oldP2 = p2
+            when (exifOrientation) {
+                ExifInterface.ORIENTATION_ROTATE_270 -> {
+                    p1 = -oldP2
+                    p2 = oldP1
+                }
+                else -> {
+                    p1 = oldP2
+                    p2 = -oldP1
+                }
+            }
+        }
+        return K(fx * scaleX, fy * scaleY, cx * scaleX, cy * scaleY, k1, k2, k3, p1, p2)
+    }
+
+    /** Lê as dimensões finais após inSampleSize + EXIF sem alocar o Bitmap. */
+    private fun decodeOrientedSize(file: File): Pair<Int, Int> {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, bounds)
+        require(bounds.outWidth > 0 && bounds.outHeight > 0) {
+            "Não foi possível ler dimensões de ${file.path}"
+        }
+        val longEdge = max(bounds.outWidth, bounds.outHeight)
+        var sampleSize = 1
+        while (longEdge / (sampleSize * 2) >= MAX_DECODE_LONG_EDGE) {
+            sampleSize *= 2
+        }
+        val sampledW = max(1, bounds.outWidth / sampleSize)
+        val sampledH = max(1, bounds.outHeight / sampleSize)
+        val exif = ExifInterface(file.path).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL,
+        )
+        return when (exif) {
+            ExifInterface.ORIENTATION_ROTATE_90,
+            ExifInterface.ORIENTATION_ROTATE_270,
+            ExifInterface.ORIENTATION_TRANSPOSE,
+            ExifInterface.ORIENTATION_TRANSVERSE -> sampledH to sampledW
+            else -> sampledW to sampledH
+        }
     }
     private fun resolveFramePath(dir:File,raw:String):File { val direct=File(raw); if(direct.isFile)return direct; val byName=File(dir,direct.name); if(byName.isFile)return byName; return File(dir,raw) }
     private fun loadOrientedBitmap(file: File): Bitmap {
@@ -900,6 +1373,23 @@ internal class SphereReferencePanoramaGenerator {
     internal companion object {
         const val MAX_DECODE_LONG_EDGE = 2048
 
+        private val SRGB_TO_LINEAR = FloatArray(256) { i ->
+            val v = i / 255.0
+            (if (v <= 0.04045) v / 12.92 else Math.pow((v + 0.055) / 1.055, 2.4)).toFloat()
+        }
+
+        private const val LINEAR_LUT_SIZE = 4096
+        private val LINEAR_TO_SRGB = IntArray(LINEAR_LUT_SIZE + 1) { i ->
+            val v = i.toDouble() / LINEAR_LUT_SIZE
+            val s = if (v <= 0.0031308) 12.92 * v else 1.055 * Math.pow(v, 1.0 / 2.4) - 0.055
+            (s * 255.0 + 0.5).toInt().coerceIn(0, 255)
+        }
+
+        private fun linearToSrgbByte(linear: Float): Int {
+            val idx = (linear.coerceIn(0f, 1f) * LINEAR_LUT_SIZE + 0.5f).toInt().coerceIn(0, LINEAR_LUT_SIZE)
+            return LINEAR_TO_SRGB[idx]
+        }
+
         /**
          * Solves global per-frame exposure gains across all overlapping pairs
          * (not just against frame 0) so distant rings and opposite directions
@@ -926,7 +1416,7 @@ internal class SphereReferencePanoramaGenerator {
                 logGains = next
             }
             val median = logGains.sorted()[count / 2]
-            return DoubleArray(count) { exp(logGains[it] - median).coerceIn(0.90, 1.12) }
+            return DoubleArray(count) { exp(logGains[it] - median).coerceIn(0.75, 1.33) }
         }
     }
 }

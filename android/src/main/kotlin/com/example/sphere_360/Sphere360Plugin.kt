@@ -4,9 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import java.io.ByteArrayOutputStream
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -24,6 +21,10 @@ class Sphere360Plugin :
     private lateinit var methodChannel: MethodChannel
 
     private lateinit var orientationChannel: EventChannel
+
+    private lateinit var progressChannel: EventChannel
+
+    private var progressSink: EventChannel.EventSink? = null
 
     private lateinit var rotationHandler: RotationStreamHandler
 
@@ -73,6 +74,19 @@ class Sphere360Plugin :
         )
 
         orientationChannel.setStreamHandler(rotationHandler)
+
+        progressChannel = EventChannel(
+            binding.binaryMessenger,
+            "sphere_360/progress"
+        )
+        progressChannel.setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                progressSink = events
+            }
+            override fun onCancel(arguments: Any?) {
+                progressSink = null
+            }
+        })
 
         cameraOpticsReader = CameraOpticsReader(
             binding.applicationContext
@@ -166,54 +180,19 @@ class Sphere360Plugin :
                     )
                     return
                 }
-                panoramaGenerator.generate(sessionDirectory, strategy, poseRefinement, result)
+                panoramaGenerator.generate(
+                    sessionDirectory,
+                    strategy,
+                    poseRefinement,
+                    result,
+                    progress = { stage, fraction ->
+                        progressSink?.success(mapOf("stage" to stage, "progress" to fraction))
+                    },
+                )
             }
 
             "validateCaptureOverlap" -> {
                 captureVisualValidation.validate(call, result)
-            }
-
-            "resizeJpeg" -> {
-                val sourcePath = call.argument<String>("sourcePath")
-                val targetWidth = call.argument<Int>("width")
-                val targetHeight = call.argument<Int>("height")
-                val quality = (call.argument<Int>("quality") ?: 94).coerceIn(50, 100)
-                if (sourcePath.isNullOrBlank() || targetWidth == null || targetHeight == null ||
-                    targetWidth <= 0 || targetHeight <= 0
-                ) {
-                    result.error(
-                        "INVALID_RESIZE_ARGS",
-                        "Parâmetros inválidos para redimensionamento JPEG.",
-                        null,
-                    )
-                    return
-                }
-                Thread {
-                    try {
-                        val decoded = BitmapFactory.decodeFile(sourcePath)
-                            ?: throw IllegalArgumentException("Não foi possível decodificar $sourcePath.")
-                        val scaled = if (decoded.width == targetWidth && decoded.height == targetHeight) {
-                            decoded
-                        } else {
-                            Bitmap.createScaledBitmap(decoded, targetWidth, targetHeight, true)
-                        }
-                        val out = ByteArrayOutputStream()
-                        try {
-                            scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
-                        } finally {
-                            if (scaled !== decoded) scaled.recycle()
-                            decoded.recycle()
-                        }
-                        val bytes = out.toByteArray()
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            result.success(bytes)
-                        }
-                    } catch (error: Exception) {
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            result.error("RESIZE_JPEG_ERROR", error.message, null)
-                        }
-                    }
-                }.start()
             }
 
             else -> {
@@ -293,6 +272,8 @@ class Sphere360Plugin :
         binding: FlutterPlugin.FlutterPluginBinding
     ) {
         orientationChannel.setStreamHandler(null)
+        progressChannel.setStreamHandler(null)
+        progressSink = null
 
         rotationHandler.dispose()
 

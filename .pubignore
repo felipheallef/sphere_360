@@ -1,0 +1,11 @@
+build/
+example/build/
+tool/
+codigo_algoritmo_sphere360/
+sphere_py/
+cpp_tests/
+*.jpg
+*.jpeg
+*.png
+AUDITORIA_*.md
+example/devtools_options.yaml
