@@ -24,8 +24,17 @@ target_compile_options(
     sphere_core
     PRIVATE
     -O3
+    -fvisibility=hidden
+    -ffunction-sections
+    -fdata-sections
     -Wall
     -Wextra
+)
+
+target_link_options(
+    sphere_core
+    PRIVATE
+    -Wl,--gc-sections
 )
 
 find_library(log-lib log)

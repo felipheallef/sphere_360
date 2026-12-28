@@ -204,10 +204,70 @@ static void testRansacAndJointBA() {
     std::cout << "[PASS] testJointBA (focalScale=" << estScale << " vs " << trueScale << ")\n";
 }
 
+static void testGraphCutTripleJunctionAndBorderHalo() {
+    // 3-label triple junction: frames 0 and 1 disagree strongly on a central seam,
+    // while frame 2 agrees smoothly with both and should expand cleanly to resolve
+    // the triple junction (exercises auxiliary node `source -> aux` polarity).
+    const int w = 24, h = 12, n = w * h;
+    std::vector<uint32_t> pixels(3 * n, 0xff808080u);
+    std::vector<uint8_t> valid(3 * n, 1);
+    std::vector<float> score(3 * n, 0.5f);
+    std::vector<float> grad(3 * n, 0.0f);
+    std::vector<int32_t> labels(n, 0);
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int p = y * w + x;
+            labels[p] = (x < w / 2) ? 0 : 1;
+            // Frame 0 and 1 have strong disagreement across x = w/2
+            pixels[0 * n + p] = 0xffffffffu;
+            pixels[1 * n + p] = 0xff000000u;
+            // Frame 2 matches frame 0 on left, frame 1 on right, with high score in middle
+            pixels[2 * n + p] = (x < w / 2) ? 0xffffffffu : 0xff000000u;
+            score[0 * n + p] = (x < 6) ? 0.95f : 0.2f;
+            score[1 * n + p] = (x >= 18) ? 0.95f : 0.2f;
+            score[2 * n + p] = (x >= 6 && x < 18) ? 0.95f : 0.2f;
+        }
+    }
+    sphere_graph_cut_seams(3, w, h, pixels.data(), valid.data(), score.data(), grad.data(), labels.data(), 2);
+    int frame2Count = 0;
+    for (int p = 0; p < n; ++p) if (labels[p] == 2) frame2Count++;
+    assert(frame2Count > 0);
+    std::cout << "[PASS] testGraphCutTripleJunction (frame2 claimed " << frame2Count << " px)\n";
+
+    // Normalized Convolution border-halo check: a constant 0.6 image covering half
+    // the sphere must have zero halo overshoot/undershoot at its mask boundary.
+    const int mw = 32, mh = 16, mn = mw * mh;
+    auto* mb = sphere_mb_create(mw, mh, 4);
+    std::vector<float> r(mn, 0.6f), g(mn, 0.6f), b(mn, 0.6f), sw(mn, 1.0f);
+    std::vector<uint8_t> mv(mn, 0);
+    for (int y = 0; y < mh; ++y) {
+        for (int x = 0; x < mw / 2; ++x) mv[y * mw + x] = 1;
+    }
+    sphere_mb_feed(mb, r.data(), g.data(), b.data(), mv.data(), sw.data());
+    std::vector<float> outR(mn), outG(mn), outB(mn);
+    sphere_mb_blend(mb, outR.data(), outG.data(), outB.data());
+    sphere_mb_destroy(mb);
+    for (int y = 2; y < mh - 2; ++y) {
+        for (int x = 0; x < mw / 2; ++x) {
+            assert(std::abs(outR[y * mw + x] - 0.6f) < 1e-3f);
+        }
+    }
+    std::cout << "[PASS] testNormalizedConvolutionNoBorderHalo\n";
+
+    // Brown-Conrady roundtrip (distort -> undistort)
+    double xd = 0.0, yd = 0.0, xu = 0.0, yu = 0.0;
+    sphere_distort_point(0.35, -0.25, -0.22, 0.06, -0.01, 0.002, -0.001, &xd, &yd);
+    sphere_undistort_point(xd, yd, -0.22, 0.06, -0.01, 0.002, -0.001, &xu, &yu);
+    assert(std::abs(xu - 0.35) < 1e-6 && std::abs(yu - (-0.25)) < 1e-6);
+    std::cout << "[PASS] testBrownConradyRoundtrip\n";
+}
+
 int main() {
     std::cout << "Testing " << sphere_core_version() << "...\n";
     testVignette();
     testGraphCut();
+    testGraphCutTripleJunctionAndBorderHalo();
     testMultiBandAndNadir();
     testRansacAndJointBA();
     std::cout << "ALL C++17 CORE TESTS PASSED!\n";

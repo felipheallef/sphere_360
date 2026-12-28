@@ -134,6 +134,24 @@ void sphere_bundle_adjust_joint(
     double* out_quats_wxyz,
     double* out_focal_scale);
 
+/**
+ * Forward Brown-Conrady radial/tangential distortion (Brown 1966; Zhang 2000):
+ * maps undistorted normalized camera coordinates (xu, yu) -> distorted (xd, yd).
+ */
+void sphere_distort_point(
+    double xu, double yu,
+    double k1, double k2, double k3, double p1, double p2,
+    double* out_xd, double* out_yd);
+
+/**
+ * Inverse Brown-Conrady undistortion via fixed-point iteration:
+ * maps distorted normalized camera coordinates (xd, yd) -> undistorted (xu, yu).
+ */
+void sphere_undistort_point(
+    double xd, double yd,
+    double k1, double k2, double k3, double p1, double p2,
+    double* out_xu, double* out_yu);
+
 /** Returns a static version identifier for runtime verification of the C++17 core. */
 const char* sphere_core_version(void);
 

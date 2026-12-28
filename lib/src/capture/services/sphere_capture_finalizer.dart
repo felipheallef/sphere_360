@@ -2,8 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:image_size_getter/file_input.dart';
-import 'package:image_size_getter/image_size_getter.dart';
 
 import '../../camera/backends/camera2_backend.dart';
 import '../../camera/backends/flutter_camera_backend.dart';
@@ -103,15 +101,14 @@ class SphereCaptureFinalizer {
     final imagePath = '${sessionDirectory.path}/frame_$frameNumber.jpg';
     final savedImage = await File(picture.path).copy(imagePath);
 
-    if (frameNumber == 1) {
-      final size = ImageSizeGetter.getSizeResult(FileInput(savedImage)).size;
-      final displayW = size.needRotate ? size.height : size.width;
-      final displayH = size.needRotate ? size.width : size.height;
-      SphereLogger.debug(
-        'JPEG armazenado: ${size.width}x${size.height} '
-        '(EXIF: ${displayW}x$displayH)',
-        tag: 'Capture',
-      );
+    if (frameNumber == 1 && kDebugMode) {
+      final dims = _readJpegDimensions(savedImage);
+      if (dims != null) {
+        SphereLogger.debug(
+          'JPEG armazenado: ${dims.$1}x${dims.$2}',
+          tag: 'Capture',
+        );
+      }
     }
 
     return SphereCapturedFrame(
@@ -242,16 +239,14 @@ class SphereCaptureFinalizer {
     try {
       final directory = await store.sessionDirectoryPath(sessionId);
       final panoramaService = SpherePanoramaService();
-      if (Platform.isIOS) {
-        progressSubscription = panoramaService.progressEvents.listen((event) {
-          final stage = event['stage'] as String? ?? 'Processando';
-          final fraction = (event['progress'] as num?)?.toDouble();
-          final percent = fraction == null
-              ? ''
-              : ' ${(fraction * 100).round()}%';
-          onStatusChanged('$stage$percent');
-        });
-      }
+      progressSubscription = panoramaService.progressEvents.listen((event) {
+        final stage = event['stage'] as String? ?? 'Processando';
+        final fraction = (event['progress'] as num?)?.toDouble();
+        final percent = fraction == null
+            ? ''
+            : ' ${(fraction * 100).round()}%';
+        onStatusChanged('$stage$percent');
+      });
       final result = await panoramaService.generate(
         sessionDirectory: directory,
         strategy: 'KOTLIN_REFERENCE_PDI',
@@ -277,6 +272,42 @@ class SphereCaptureFinalizer {
     } finally {
       await progressSubscription?.cancel();
     }
+  }
+
+  /// Lê dimensões (width, height) diretamente do marcador SOF do cabeçalho JPEG
+  /// sem depender de pacotes externos.
+  (int, int)? _readJpegDimensions(File file) {
+    try {
+      final bytes = file.readAsBytesSync();
+      if (bytes.length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return null;
+      var offset = 2;
+      while (offset + 9 < bytes.length) {
+        if (bytes[offset] != 0xFF) return null;
+        while (offset < bytes.length && bytes[offset] == 0xFF) {
+          offset++;
+        }
+        if (offset >= bytes.length) return null;
+        final marker = bytes[offset++];
+        if (marker == 0xD9 || marker == 0xDA) break;
+        if (offset + 1 >= bytes.length) break;
+        final segLen = (bytes[offset] << 8) | bytes[offset + 1];
+        if (segLen < 2 || offset + segLen > bytes.length) break;
+        final isSof =
+            (marker >= 0xC0 && marker <= 0xC3) ||
+            (marker >= 0xC5 && marker <= 0xC7) ||
+            (marker >= 0xC9 && marker <= 0xCB) ||
+            (marker >= 0xCD && marker <= 0xCF);
+        if (isSof && offset + 7 < bytes.length) {
+          final h = (bytes[offset + 3] << 8) | bytes[offset + 4];
+          final w = (bytes[offset + 5] << 8) | bytes[offset + 6];
+          if (w > 0 && h > 0) return (w, h);
+        }
+        offset += segLen;
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
   }
 
   void logDebugCoverageReport({

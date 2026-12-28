@@ -34,8 +34,8 @@ class _SpherePanoramaViewerState extends State<SpherePanoramaViewer> {
   double _startZoom = 1;
   Offset _startFocalPoint = Offset.zero;
 
-  ui.FragmentProgram? _program;
-  ui.Image? _decodedImage;
+  ui.FragmentShader? _shader;
+  ImageInfo? _imageInfo;
   ImageStream? _imageStream;
   ImageStreamListener? _imageListener;
 
@@ -64,7 +64,10 @@ class _SpherePanoramaViewerState extends State<SpherePanoramaViewer> {
     try {
       final program = await ui.FragmentProgram.fromAsset(_shaderAsset);
       if (!mounted) return;
-      setState(() => _program = program);
+      _shader?.dispose();
+      setState(() {
+        _shader = program.fragmentShader();
+      });
     } catch (_) {
       // Mantém fallback 2D caso o shader não carregue.
     }
@@ -78,8 +81,13 @@ class _SpherePanoramaViewerState extends State<SpherePanoramaViewer> {
     }
     _imageStream = newStream;
     _imageListener = ImageStreamListener((ImageInfo info, bool _) {
-      if (!mounted) return;
-      setState(() => _decodedImage = info.image);
+      if (!mounted) {
+        info.dispose();
+        return;
+      }
+      final previous = _imageInfo;
+      setState(() => _imageInfo = info);
+      previous?.dispose();
     });
     _imageStream!.addListener(_imageListener!);
   }
@@ -89,6 +97,10 @@ class _SpherePanoramaViewerState extends State<SpherePanoramaViewer> {
     if (_imageStream != null && _imageListener != null) {
       _imageStream!.removeListener(_imageListener!);
     }
+    _imageInfo?.dispose();
+    _imageInfo = null;
+    _shader?.dispose();
+    _shader = null;
     super.dispose();
   }
 
@@ -115,8 +127,8 @@ class _SpherePanoramaViewerState extends State<SpherePanoramaViewer> {
 
   @override
   Widget build(BuildContext context) {
-    final shaderProgram = _program;
-    final decoded = _decodedImage;
+    final shader = _shader;
+    final decoded = _imageInfo?.image;
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -147,11 +159,11 @@ class _SpherePanoramaViewerState extends State<SpherePanoramaViewer> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  if (shaderProgram != null && decoded != null)
+                  if (shader != null && decoded != null)
                     CustomPaint(
                       size: size,
                       painter: _EquirectangularPerspectivePainter(
-                        program: shaderProgram,
+                        shader: shader,
                         image: decoded,
                         headingDegrees: _heading,
                         elevationDegrees: _elevation,
@@ -207,14 +219,14 @@ class _SpherePanoramaViewerState extends State<SpherePanoramaViewer> {
 
 class _EquirectangularPerspectivePainter extends CustomPainter {
   const _EquirectangularPerspectivePainter({
-    required this.program,
+    required this.shader,
     required this.image,
     required this.headingDegrees,
     required this.elevationDegrees,
     required this.zoom,
   });
 
-  final ui.FragmentProgram program;
+  final ui.FragmentShader shader;
   final ui.Image image;
   final double headingDegrees;
   final double elevationDegrees;
@@ -223,7 +235,6 @@ class _EquirectangularPerspectivePainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0) return;
-    final shader = program.fragmentShader();
     // FOV vertical base de 75° dividido pelo zoom (entre ~21° e ~100°).
     final fovYRadians = (75.0 / zoom).clamp(20.0, 105.0) * math.pi / 180.0;
     final tanHalfFovY = math.tan(fovYRadians * 0.5);

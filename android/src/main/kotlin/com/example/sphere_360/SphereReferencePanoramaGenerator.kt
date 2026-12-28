@@ -26,7 +26,32 @@ import kotlin.math.sqrt
  */
 internal class SphereReferencePanoramaGenerator {
     data class Frame(val path: File, var quaternion: Quaternion, var k: K)
-    data class K(val fx: Double, val fy: Double, val cx: Double, val cy: Double)
+    data class K(
+        val fx: Double,
+        val fy: Double,
+        val cx: Double,
+        val cy: Double,
+        val k1: Double = 0.0,
+        val k2: Double = 0.0,
+        val k3: Double = 0.0,
+        val p1: Double = 0.0,
+        val p2: Double = 0.0,
+    ) {
+        val hasDistortion: Boolean
+            get() = abs(k1) > 1e-6 || abs(k2) > 1e-6 || abs(k3) > 1e-6 || abs(p1) > 1e-6 || abs(p2) > 1e-6
+
+        /** Distorção direta Brown-Conrady (xu, yu) -> (xd, yd) para amostragem em imagem distorcida. */
+        fun distortNormalized(xu: Double, yu: Double): Pair<Double, Double> {
+            if (!hasDistortion) return xu to yu
+            val r2 = xu * xu + yu * yu
+            val r4 = r2 * r2
+            val r6 = r4 * r2
+            val rad = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+            val dx = 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu)
+            val dy = p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu
+            return (xu * rad + dx) to (yu * rad + dy)
+        }
+    }
     data class LowProjection(
         val pixels: IntArray,
         val valid: BooleanArray,
@@ -78,7 +103,7 @@ internal class SphereReferencePanoramaGenerator {
                 val q = poseResult.quaternions[index]
                 frame.quaternion = Quaternion(q.w, q.x, q.y, q.z)
                 if (abs(fScale - 1.0) > 1e-4) {
-                    frame.k = K(frame.k.fx * fScale, frame.k.fy * fScale, frame.k.cx, frame.k.cy)
+                    frame.k = frame.k.copy(fx = frame.k.fx * fScale, fy = frame.k.fy * fScale)
                 }
             }
         }
@@ -116,6 +141,8 @@ internal class SphereReferencePanoramaGenerator {
             width = width,
             height = height,
         )
+        // Mede cobertura fotográfica real antes do preenchimento sintético do nadir.
+        val coverage = feathered.covered.count { it }.toDouble() / (width * height) * 100.0
         val nadirPatch = SphereNadirPatcher.apply(
             pixels = feathered.pixels,
             covered = feathered.covered,
@@ -132,7 +159,7 @@ internal class SphereReferencePanoramaGenerator {
         writeGpano(finalFile, width, height)
         progress?.invoke("done", 1.0)
 
-        val coverage = feathered.covered.count { it }.toDouble() / (width * height) * 100.0
+        val warnings = emptyList<String>()
         val report = JSONObject()
             .put("method", "codigo_algoritmo_sphere360_reference")
             .put("nativeCoreVersion", SphereNativeCore.version)
@@ -155,7 +182,7 @@ internal class SphereReferencePanoramaGenerator {
             .put("nadirPatchApplied", nadirPatch.applied)
             .put("nadirPatchDegrees", nadirPatch.patchDegrees)
             .put("gpano", true)
-            .put("warnings", listOf("DpSeamFinder COLOR_GRAD exato do OpenCV não está incluído; labels usam ICM determinístico compatível com a especificação de referência."))
+            .put("warnings", warnings)
             .put("pose_refinement", poseReport(poseResult, refinementMode, frames.size))
         val reportFile = File(sessionDirectory, "composition_report.json")
         reportFile.writeText(report.toString(2))
@@ -163,7 +190,7 @@ internal class SphereReferencePanoramaGenerator {
             "path" to finalFile.path,
             "width" to width, "height" to height,
             "coveragePercent" to coverage, "reportPath" to reportFile.path,
-            "warnings" to listOf("DpSeamFinder COLOR_GRAD exato do OpenCV não está incluído; labels usam ICM determinístico compatível com a especificação de referência."),
+            "warnings" to warnings,
         )
     }
 
@@ -349,8 +376,9 @@ internal class SphereReferencePanoramaGenerator {
                 val local = q.rotate(cl * lonCos[x], cl * lonSin[x], sl)
                 val depth = -local.z
                 if (depth <= 1e-4) continue
-                val u = frame.k.cx + frame.k.fx * local.x / depth
-                val v = frame.k.cy - frame.k.fy * local.y / depth
+                val (xd, yd) = frame.k.distortNormalized(local.x / depth, -local.y / depth)
+                val u = frame.k.cx + frame.k.fx * xd
+                val v = frame.k.cy + frame.k.fy * yd
                 if (u < .5 || v < .5 || u >= bitmapW - 1.5 || v >= bitmapH - 1.5) continue
                 val index = rowOffset + x
                 pixels[index] = sample(bitmapPixels, bitmapW, u, v)
@@ -1248,7 +1276,17 @@ internal class SphereReferencePanoramaGenerator {
         // and principal point to the decoded image before projecting it.
         val scaleX = imageWidth.toDouble() / referenceWidth
         val scaleY = imageHeight.toDouble() / referenceHeight
-        return K(fx * scaleX, fy * scaleY, cx * scaleX, cy * scaleY)
+        // Aplica Brown-Conrady em software apenas se o ISP do aparelho não
+        // aplicou correção de distorção em hardware (evita dupla undistortion).
+        val corrMode = calibration.optString("distortionCorrectionMode", "").uppercase()
+        val hwCorrected = corrMode.contains("HIGH_QUALITY") || corrMode.contains("FAST")
+        val distArr = if (!hwCorrected) calibration.optJSONArray("distortion") else null
+        val k1 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(0, 0.0) else 0.0
+        val k2 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(1, 0.0) else 0.0
+        val k3 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(2, 0.0) else 0.0
+        val p1 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(3, 0.0) else 0.0
+        val p2 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(4, 0.0) else 0.0
+        return K(fx * scaleX, fy * scaleY, cx * scaleX, cy * scaleY, k1, k2, k3, p1, p2)
     }
 
     /** Lê as dimensões finais após inSampleSize + EXIF sem alocar o Bitmap. */

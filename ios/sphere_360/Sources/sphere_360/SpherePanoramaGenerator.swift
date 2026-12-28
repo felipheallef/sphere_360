@@ -222,7 +222,11 @@ final class SpherePanoramaGenerator {
             let isPrimary = labels[lp] == i
             let isSecondary = seamBand.neighborLabel[lp] == i
             if !isPrimary && !isSecondary { continue }
-            guard let color = sampleRay(frame, image: raster, qConj: qConj, vx: cl * lonCos[x], vy: cl * lonSin[x], vz: sl, gain: gain) else {
+            guard let color = sampleRay(
+              frame, image: raster, qConj: qConj,
+              vx: cl * lonCos[x], vy: cl * lonSin[x], vz: sl,
+              gain: gain, vigC1: vigC1, vigC2: vigC2
+            ) else {
               continue
             }
             let p = outRow + x
@@ -274,6 +278,7 @@ final class SpherePanoramaGenerator {
     // Preenchimento de micro-buracos e reconstrução gnomônica harmônica do nadir via C++17 core.
     var covMask01 = covered.map { $0 != 0 ? UInt8(1) : UInt8(0) }
     let microHolesFilled = Int(sphere_fill_micro_holes(&output, &covMask01, Int32(width), Int32(height)))
+    let coverage = Double(covMask01.reduce(0) { $0 + ($1 == 0 ? 0 : 1) }) / Double(covMask01.count) * 100.0
     var nadirDeg: Double = 0.0
     let nadirPatched = Int(sphere_patch_nadir(&output, &covMask01, Int32(width), Int32(height), &nadirDeg))
     for p in covered.indices where covMask01[p] != 0 { covered[p] = 255 }
@@ -285,7 +290,6 @@ final class SpherePanoramaGenerator {
     try encodeGrayPNG(covered, width: width, height: height).write(to: sessionDirectory.appendingPathComponent("coverage_mask.png"), options: .atomic)
     try encodeGrayPNG(overlaps, width: lowW, height: lowH).write(to: sessionDirectory.appendingPathComponent("overlap_map.png"), options: .atomic)
 
-    let coverage = Double(covered.reduce(0) { $0 + ($1 == 0 ? 0 : 1) }) / Double(covered.count) * 100.0
     let coreVer = String(cString: sphere_core_version())
     let warnings = [
       "iOS executa o núcleo compartilhado C++17 (\(coreVer)): Graph-Cut, Vinheta Goldman, Multi-Band 5 níveis e Nadir Gnomônico.",
@@ -916,14 +920,26 @@ final class SpherePanoramaGenerator {
     }
   }
 
-  private func sampleRay(_ frame: Frame, image: Raster, qConj: Quaternion, vx: Double, vy: Double, vz: Double, gain: Double) -> UInt32? {
+  private func sampleRay(
+    _ frame: Frame, image: Raster, qConj: Quaternion,
+    vx: Double, vy: Double, vz: Double,
+    gain: Double, vigC1: Double = 0.0, vigC2: Double = 0.0
+  ) -> UInt32? {
     let local = qConj.rotate(V3(x: vx, y: vy, z: vz))
     let d = -local.z
     guard d > 1e-4 else { return nil }
     let u = frame.k.cx + frame.k.fx * local.x / d
     let v = frame.k.cy - frame.k.fy * local.y / d
     guard u >= 0.5, v >= 0.5, u < Double(image.width) - 1.5, v < Double(image.height) - 1.5 else { return nil }
-    return applyGain(sampleImage(image, u: u, v: v), gain)
+    var effectiveGain = gain
+    if abs(vigC1) >= 1e-3 || abs(vigC2) >= 1e-3 {
+      let nx = (u - frame.k.cx) / max(frame.k.cx, 1.0)
+      let ny = (v - frame.k.cy) / max(frame.k.cy, 1.0)
+      let r2 = min(1.0, max(0.0, (nx * nx + ny * ny) * 0.5))
+      let vig = min(1.12, max(0.68, 1.0 + vigC1 * r2 + vigC2 * r2 * r2))
+      effectiveGain /= vig
+    }
+    return applyGain(sampleImage(image, u: u, v: v), effectiveGain)
   }
 
   private func sampleImage(_ image: Raster, u: Double, v: Double) -> UInt32 {

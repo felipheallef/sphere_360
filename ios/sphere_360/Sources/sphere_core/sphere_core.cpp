@@ -425,8 +425,45 @@ struct SphereMultiBandHandle {
 
 extern "C" {
 
+void sphere_distort_point(
+    double xu, double yu,
+    double k1, double k2, double k3, double p1, double p2,
+    double* out_xd, double* out_yd) {
+    if (!out_xd || !out_yd) return;
+    double r2 = xu * xu + yu * yu;
+    double r4 = r2 * r2;
+    double r6 = r4 * r2;
+    double rad = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
+    double dx = 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu);
+    double dy = p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu;
+    *out_xd = xu * rad + dx;
+    *out_yd = yu * rad + dy;
+}
+
+void sphere_undistort_point(
+    double xd, double yd,
+    double k1, double k2, double k3, double p1, double p2,
+    double* out_xu, double* out_yu) {
+    if (!out_xu || !out_yu) return;
+    double x = xd;
+    double y = yd;
+    for (int iter = 0; iter < 6; ++iter) {
+        double r2 = x * x + y * y;
+        double r4 = r2 * r2;
+        double r6 = r4 * r2;
+        double rad = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
+        if (std::abs(rad) < 1e-6) break;
+        double dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+        double dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+        x = (xd - dx) / rad;
+        y = (yd - dy) / rad;
+    }
+    *out_xu = x;
+    *out_yu = y;
+}
+
 const char* sphere_core_version(void) {
-    return "sphere_360_cpp17_v1.0";
+    return "sphere_360_cpp17_v1.1";
 }
 
 void sphere_graph_cut_seams(
@@ -508,7 +545,9 @@ void sphere_graph_cut_seams(
                 float dKeep = dataCost(lp, p);
                 float dAlpha = dataCost(alpha, p);
                 if (lp == alpha) {
-                    dinic.addEdge(u, sink, kInf);
+                    // Under S = expand to alpha, T = keep lp: pinning u to S
+                    // requires source -> u = INF (cutting it to put u in T costs INF).
+                    dinic.addEdge(source, u, kInf);
                 } else {
                     dinic.addEdge(source, u, dKeep);
                     dinic.addEdge(u, sink, dAlpha);
@@ -531,30 +570,56 @@ void sphere_graph_cut_seams(
                     float w = smoothCost(lp, alpha, p, q);
                     dinic.addEdge(source, u, w);
                 } else {
+                    // Triple-junction auxiliary node (Boykov, Veksler & Zabih, TPAMI 2001)
+                    // Under S = alpha, T = keep: source -> aux = wPQ ensures:
+                    //   (S,S) -> 0, (T,T) -> wPQ, (S,T) -> wQA, (T,S) -> wPA.
                     int aux = nextAux++;
                     float wPA = smoothCost(lp, alpha, p, q);
                     float wQA = smoothCost(lq, alpha, p, q);
                     float wPQ = smoothCost(lp, lq, p, q);
                     dinic.addUndirectedEdge(u, aux, wPA);
                     dinic.addUndirectedEdge(v, aux, wQA);
-                    dinic.addEdge(aux, sink, wPQ);
+                    dinic.addEdge(source, aux, wPQ);
                 }
+            };
+
+            auto addBoundary = [&](int u, int p, int q) {
+                int lq = labels[q];
+                if (lq < 0 || lq >= num_frames) return;
+                int lp = labels[p];
+                if (lp == alpha) return;
+                float wAlpha = smoothCost(alpha, lq, p, q);
+                float wKeep = smoothCost(lp, lq, p, q);
+                dinic.addEdge(u, sink, wAlpha);
+                dinic.addEdge(source, u, wKeep);
             };
 
             for (int u = 0; u < numActive; ++u) {
                 int p = activePixels[u];
                 int x = p % width;
                 int y = p / width;
+                int left = y * width + ((x == 0) ? (width - 1) : (x - 1));
                 int right = y * width + ((x == width - 1) ? 0 : (x + 1));
+                if (activeIdx[left] < 0) {
+                    addBoundary(u, p, left);
+                }
                 int vR = activeIdx[right];
                 if (vR >= 0 && vR != u) {
                     addPairwise(u, vR, p, right);
+                } else if (vR < 0) {
+                    addBoundary(u, p, right);
+                }
+                if (y > 0) {
+                    int up = (y - 1) * width + x;
+                    if (activeIdx[up] < 0) addBoundary(u, p, up);
                 }
                 if (y + 1 < height) {
                     int down = (y + 1) * width + x;
                     int vD = activeIdx[down];
                     if (vD >= 0) {
                         addPairwise(u, vD, p, down);
+                    } else {
+                        addBoundary(u, p, down);
                     }
                 }
             }
@@ -676,60 +741,43 @@ void sphere_mb_feed(
         gW[l + 1] = downsampleSpherical(gW[l], cw, ch, nw, nh);
     }
 
-    // Normalized Convolution (Knutsson & Westin 1993)
-    for (int l = 0; l < h->levels; ++l) {
-        size_t sz = gV[l].size();
-        for (size_t i = 0; i < sz; ++i) {
-            float v = gV[l][i];
-            if (v > 1e-4f) {
-                gR[l][i] /= v;
-                gG[l][i] /= v;
-                gB[l][i] /= v;
-            } else {
-                gR[l][i] = 0.0f;
-                gG[l][i] = 0.0f;
-                gB[l][i] = 0.0f;
-            }
-        }
-    }
-
+    // Exact Normalized Convolution (Knutsson & Westin, CVPR 1993):
+    // keep gR/gG/gB pre-multiplied by gV at all levels and divide upsample(gPre)
+    // by upsample(gV) to prevent zero-bleeding halos at frame boundaries.
     for (int l = 0; l < h->levels; ++l) {
         size_t sz = gV[l].size();
         if (l == h->levels - 1) {
             for (size_t i = 0; i < sz; ++i) {
-                if (gV[l][i] <= 1e-4f) continue;
+                float vi = gV[l][i];
+                if (vi <= 1e-4f) continue;
                 float w = gW[l][i];
-                h->accR[l][i] += gR[l][i] * w;
-                h->accG[l][i] += gG[l][i] * w;
-                h->accB[l][i] += gB[l][i] * w;
+                float invV = 1.0f / vi;
+                h->accR[l][i] += (gR[l][i] * invV) * w;
+                h->accG[l][i] += (gG[l][i] * invV) * w;
+                h->accB[l][i] += (gB[l][i] * invV) * w;
                 h->accW[l][i] += w;
             }
         } else {
             int cw = h->levelW[l], ch = h->levelH[l];
             int nw = h->levelW[l + 1], nh = h->levelH[l + 1];
-            auto upR = upsampleSpherical(gR[l + 1], nw, nh, cw, ch);
-            auto upG = upsampleSpherical(gG[l + 1], nw, nh, cw, ch);
-            auto upB = upsampleSpherical(gB[l + 1], nw, nh, cw, ch);
+            auto upRPre = upsampleSpherical(gR[l + 1], nw, nh, cw, ch);
+            auto upGPre = upsampleSpherical(gG[l + 1], nw, nh, cw, ch);
+            auto upBPre = upsampleSpherical(gB[l + 1], nw, nh, cw, ch);
             auto upV = upsampleSpherical(gV[l + 1], nw, nh, cw, ch);
             for (size_t i = 0; i < sz; ++i) {
-                if (gV[l][i] <= 1e-4f) continue;
+                float vi = gV[l][i];
+                if (vi <= 1e-4f) continue;
                 float w = gW[l][i];
-                float baseR = (upV[i] > 1e-4f) ? (upR[i] / std::min(1.0f, upV[i] + 1e-6f)) : gR[l][i];
-                float baseG = (upV[i] > 1e-4f) ? (upG[i] / std::min(1.0f, upV[i] + 1e-6f)) : gG[l][i];
-                float baseB = (upV[i] > 1e-4f) ? (upB[i] / std::min(1.0f, upV[i] + 1e-6f)) : gB[l][i];
-                // Keep exact normalized upsample (gR[l+1] is already normalized, so weight by validity ratio).
-                if (upV[i] > 0.25f) {
-                    baseR = upR[i];
-                    baseG = upG[i];
-                    baseB = upB[i];
-                } else {
-                    baseR = gR[l][i];
-                    baseG = gG[l][i];
-                    baseB = gB[l][i];
-                }
-                h->accR[l][i] += (gR[l][i] - baseR) * w;
-                h->accG[l][i] += (gG[l][i] - baseG) * w;
-                h->accB[l][i] += (gB[l][i] - baseB) * w;
+                float invV = 1.0f / vi;
+                float curR = gR[l][i] * invV;
+                float curG = gG[l][i] * invV;
+                float curB = gB[l][i] * invV;
+                float baseR = (upV[i] > 1e-4f) ? (upRPre[i] / upV[i]) : curR;
+                float baseG = (upV[i] > 1e-4f) ? (upGPre[i] / upV[i]) : curG;
+                float baseB = (upV[i] > 1e-4f) ? (upBPre[i] / upV[i]) : curB;
+                h->accR[l][i] += (curR - baseR) * w;
+                h->accG[l][i] += (curG - baseG) * w;
+                h->accB[l][i] += (curB - baseB) * w;
                 h->accW[l][i] += w;
             }
         }

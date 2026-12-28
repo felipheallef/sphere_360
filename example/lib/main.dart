@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:sphere_360/sphere_360.dart';
 import 'package:talker_bloc_logger/talker_bloc_logger.dart';
+import 'package:talker_flutter/talker_flutter.dart';
 
 import 'features/gallery/bloc/session_gallery_cubit.dart';
 import 'features/gallery/bloc/session_gallery_state.dart';
@@ -12,12 +13,35 @@ import 'features/gallery/presentation/session_gallery_screen.dart';
 import 'features/capture/bloc/capture_launch_cubit.dart';
 import 'features/capture/bloc/capture_launch_state.dart';
 
+final Talker appTalker = TalkerFlutter.init(
+  settings: TalkerSettings(maxHistoryItems: 1000, useConsoleLogs: true),
+);
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
 
-  final talker = SphereLogger.talker;
+  SphereLogger.configure((level, message, {tag, error, stackTrace}) {
+    final formatted = (tag == null || tag.isEmpty)
+        ? '[Sphere360] $message'
+        : '[Sphere360][$tag] $message';
+    switch (level) {
+      case SphereLogLevel.debug:
+        appTalker.debug(formatted);
+      case SphereLogLevel.info:
+        appTalker.info(formatted);
+      case SphereLogLevel.warning:
+        appTalker.warning(formatted);
+      case SphereLogLevel.error:
+        if (error != null) {
+          appTalker.handle(error, stackTrace, formatted);
+        } else {
+          appTalker.error(formatted, null, stackTrace);
+        }
+    }
+  });
+
   Bloc.observer = TalkerBlocObserver(
-    talker: talker,
+    talker: appTalker,
     settings: const TalkerBlocLoggerSettings(
       printEventFullData: false,
       printStateFullData: false,
@@ -25,10 +49,10 @@ void main() {
   );
 
   FlutterError.onError = (details) {
-    talker.handle(details.exception, details.stack, 'FlutterError');
+    appTalker.handle(details.exception, details.stack, 'FlutterError');
   };
   PlatformDispatcher.instance.onError = (error, stack) {
-    talker.handle(error, stack, 'Uncaught PlatformError');
+    appTalker.handle(error, stack, 'Uncaught PlatformError');
     return true;
   };
 
@@ -50,7 +74,7 @@ class Sphere360Demo extends StatelessWidget {
         ),
         child: MaterialApp(
           debugShowCheckedModeBanner: false,
-          navigatorObservers: [TalkerRouteObserver(SphereLogger.talker)],
+          navigatorObservers: [TalkerRouteObserver(appTalker)],
           theme: ThemeData(
             useMaterial3: true,
             colorScheme: ColorScheme.fromSeed(
@@ -246,7 +270,7 @@ class _DemoHomeScreenState extends State<DemoHomeScreen> {
           tooltip: 'Logs (Talker)',
           onPressed: () => Navigator.of(context).push(
             MaterialPageRoute<void>(
-              builder: (_) => TalkerScreen(talker: SphereLogger.talker),
+              builder: (_) => TalkerScreen(talker: appTalker),
             ),
           ),
           icon: const Icon(Icons.terminal_rounded),
