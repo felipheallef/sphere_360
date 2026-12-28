@@ -16,7 +16,7 @@ import '../../../orientation/sphere_orientation.dart';
 /// O atlas é equiretangular e a seleção em regiões de sobreposição é
 /// determinística: a primeira fotografia integrada mantém seus pixels.
 class SphereIncrementalAtlas {
-  SphereIncrementalAtlas({this.width = 1024, this.height = 512})
+  SphereIncrementalAtlas({this.width = 2048, this.height = 1024})
     : _rgb = Uint8List(width * height * 3),
       _coverage = Uint8List(width * height),
       _sources = Uint16List(width * height);
@@ -141,7 +141,7 @@ class _SphereIncrementalPreviewState extends State<SphereIncrementalPreview> {
   ui.Image? _pendingPhotoImage;
   SphereOrientation? _pendingPhotoOrientation;
   String? _pendingPhotoPath;
-  ui.FragmentProgram? _program;
+  ui.FragmentShader? _shader;
   Future<void>? _integration;
   String? _lastFrameKey;
 
@@ -170,9 +170,9 @@ class _SphereIncrementalPreviewState extends State<SphereIncrementalPreview> {
       final program = await ui.FragmentProgram.fromAsset(
         'packages/sphere_360/shaders/sphere_panorama.frag',
       );
-      if (mounted) {
-        setState(() => _program = program);
-      }
+      if (!mounted) return;
+      _shader?.dispose();
+      setState(() => _shader = program.fragmentShader());
     } catch (error) {
       SphereLogger.warning(
         'Shader indisponível: $error',
@@ -210,6 +210,10 @@ class _SphereIncrementalPreviewState extends State<SphereIncrementalPreview> {
           sourceId: _atlas.integratedPhotographs + 1,
         );
         image.dispose();
+        if (!mounted) {
+          atlasImage.dispose();
+          return;
+        }
         _atlasImage?.dispose();
         _atlasImage = atlasImage;
         _integratedFramePaths.add(frame.path);
@@ -275,6 +279,8 @@ class _SphereIncrementalPreviewState extends State<SphereIncrementalPreview> {
   void dispose() {
     _atlasImage?.dispose();
     _pendingPhotoImage?.dispose();
+    _shader?.dispose();
+    _shader = null;
     super.dispose();
   }
 
@@ -290,7 +296,7 @@ class _SphereIncrementalPreviewState extends State<SphereIncrementalPreview> {
         orientation: widget.orientation,
         horizontalFov: widget.horizontalFov,
         verticalFov: widget.verticalFov,
-        program: _program,
+        shader: _shader,
       ),
       size: Size.infinite,
     );
@@ -305,7 +311,7 @@ class _SphereIncrementalPainter extends CustomPainter {
     required this.orientation,
     required this.horizontalFov,
     required this.verticalFov,
-    required this.program,
+    required this.shader,
   });
 
   final ui.Image? atlas;
@@ -314,7 +320,7 @@ class _SphereIncrementalPainter extends CustomPainter {
   final SphereOrientation? orientation;
   final double horizontalFov;
   final double verticalFov;
-  final ui.FragmentProgram? program;
+  final ui.FragmentShader? shader;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -367,21 +373,22 @@ class _SphereIncrementalPainter extends CustomPainter {
   ) {
     // A textura equiretangular é amostrada pelo shader; yaw/pitch/roll
     // mudam somente o ponto de vista, nunca a posição dos frames no atlas.
-    final shader = program?.fragmentShader();
-    if (shader == null) {
+    final activeShader = shader;
+    if (activeShader == null) {
       return;
     }
-    shader.setImageSampler(0, image);
-    shader.setFloat(0, pose.w);
-    shader.setFloat(1, pose.x);
-    shader.setFloat(2, pose.y);
-    shader.setFloat(3, pose.z);
-    shader.setFloat(4, math.tan(horizontalFov * math.pi / 360));
-    shader.setFloat(5, math.tan(verticalFov * math.pi / 360));
-    shader.setFloat(6, size.width / size.height);
-    shader.setFloat(7, size.width);
-    shader.setFloat(8, size.height);
-    canvas.drawRect(Offset.zero & size, Paint()..shader = shader);
+    activeShader
+      ..setImageSampler(0, image)
+      ..setFloat(0, pose.w)
+      ..setFloat(1, pose.x)
+      ..setFloat(2, pose.y)
+      ..setFloat(3, pose.z)
+      ..setFloat(4, math.tan(horizontalFov * math.pi / 360))
+      ..setFloat(5, math.tan(verticalFov * math.pi / 360))
+      ..setFloat(6, size.width / size.height)
+      ..setFloat(7, size.width)
+      ..setFloat(8, size.height);
+    canvas.drawRect(Offset.zero & size, Paint()..shader = activeShader);
   }
 
   bool _isNearCapturePose(
@@ -424,7 +431,7 @@ class _SphereIncrementalPainter extends CustomPainter {
       oldDelegate.pendingPhoto != pendingPhoto ||
       oldDelegate.pendingPhotoOrientation != pendingPhotoOrientation ||
       oldDelegate.orientation != orientation ||
-      oldDelegate.program != program ||
+      oldDelegate.shader != shader ||
       oldDelegate.horizontalFov != horizontalFov ||
       oldDelegate.verticalFov != verticalFov;
 }
@@ -434,8 +441,8 @@ Future<Uint8List> _readFileBytes(String path) async {
   return file.readAsBytes();
 }
 
-Future<ui.Image> _decode(Uint8List bytes) async {
-  final codec = await ui.instantiateImageCodec(bytes);
+Future<ui.Image> _decode(Uint8List bytes, {int targetWidth = 768}) async {
+  final codec = await ui.instantiateImageCodec(bytes, targetWidth: targetWidth);
   final frame = await codec.getNextFrame();
   codec.dispose();
   return frame.image;
@@ -471,51 +478,107 @@ Map<String, Object?> _integrateAtlas(Map<String, Object?> input) {
   final height = input['height']! as int;
   final tanH = math.tan((input['horizontalFov']! as double) * math.pi / 360);
   final tanV = math.tan((input['verticalFov']! as double) * math.pi / 360);
-  final q = _Quaternion(
+  final qConj = _Quaternion(
     input['w']! as double,
     input['x']! as double,
     input['y']! as double,
     input['z']! as double,
-  ).normalized();
+  ).normalized().conjugate();
   final sourceId = input['sourceId']! as int;
 
+  // Matriz 3x3 do quaternion conjugado (mundo -> câmera) pré-computada uma vez.
+  final qw = qConj.w;
+  final qx = qConj.x;
+  final qy = qConj.y;
+  final qz = qConj.z;
+  final r00 = 1.0 - 2.0 * (qy * qy + qz * qz);
+  final r01 = 2.0 * (qx * qy - qw * qz);
+  final r02 = 2.0 * (qx * qz + qw * qy);
+  final r10 = 2.0 * (qx * qy + qw * qz);
+  final r11 = 1.0 - 2.0 * (qx * qx + qz * qz);
+  final r12 = 2.0 * (qy * qz - qw * qx);
+  final r20 = 2.0 * (qx * qz - qw * qy);
+  final r21 = 2.0 * (qy * qz + qw * qx);
+  final r22 = 1.0 - 2.0 * (qx * qx + qy * qy);
+
+  // Pré-computa sin/cos de azimute para evitar 2M chamadas trigonométricas.
+  final sinHeading = Float64List(width);
+  final cosHeading = Float64List(width);
+  for (var x = 0; x < width; x++) {
+    final heading = 2.0 * math.pi * (x + 0.5) / width - math.pi;
+    sinHeading[x] = math.sin(heading);
+    cosHeading[x] = math.cos(heading);
+  }
+
+  final maxSrcX = sourceWidth - 1;
+  final maxSrcY = sourceHeight - 1;
+  final invTanH = 0.5 / tanH;
+  final invTanV = 0.5 / tanV;
+
   for (var y = 0; y < height; y++) {
-    final elevation = math.pi / 2 - math.pi * (y + 0.5) / height;
+    final elevation = math.pi / 2.0 - math.pi * (y + 0.5) / height;
     final cosElevation = math.cos(elevation);
     final sinElevation = math.sin(elevation);
+    final rowOffset = y * width;
     for (var x = 0; x < width; x++) {
-      final heading = 2 * math.pi * (x + 0.5) / width - math.pi;
-      final global = _Vec3(
-        cosElevation * math.sin(heading),
-        cosElevation * math.cos(heading),
-        sinElevation,
-      );
-      final local = q.conjugate().rotate(global);
-      if (local.z >= 0) continue;
-      final nx = local.x / -local.z;
-      final ny = local.y / -local.z;
-      if (nx.abs() > tanH || ny.abs() > tanV) continue;
-      final sourceX = ((nx / tanH + 1) * 0.5 * (sourceWidth - 1)).round();
-      final sourceY = ((-ny / tanV + 1) * 0.5 * (sourceHeight - 1)).round();
-      final atlasIndex = y * width + x;
+      final atlasIndex = rowOffset + x;
       if (coverage[atlasIndex] != 0) continue;
-      final sourceIndex = (sourceY * sourceWidth + sourceX) * 4;
+
+      final gx = cosElevation * sinHeading[x];
+      final gy = cosElevation * cosHeading[x];
+      final gz = sinElevation;
+
+      final lz = r20 * gx + r21 * gy + r22 * gz;
+      if (lz >= -1e-6) continue;
+      final invDepth = -1.0 / lz;
+      final lx = (r00 * gx + r01 * gy + r02 * gz) * invDepth;
+      if (lx.abs() > tanH) continue;
+      final ly = (r10 * gx + r11 * gy + r12 * gz) * invDepth;
+      if (ly.abs() > tanV) continue;
+
+      // Amostragem bilinear para eliminar serrilhado e ruído de aliasing.
+      final sx = ((lx * invTanH + 0.5) * maxSrcX).clamp(0.0, maxSrcX.toDouble());
+      final sy = ((-ly * invTanV + 0.5) * maxSrcY).clamp(0.0, maxSrcY.toDouble());
+      final x0 = sx.toInt();
+      final y0 = sy.toInt();
+      final x1 = x0 < maxSrcX ? x0 + 1 : maxSrcX;
+      final y1 = y0 < maxSrcY ? y0 + 1 : maxSrcY;
+      final fx = sx - x0;
+      final fy = sy - y0;
+      final w00 = (1.0 - fx) * (1.0 - fy);
+      final w10 = fx * (1.0 - fy);
+      final w01 = (1.0 - fx) * fy;
+      final w11 = fx * fy;
+
+      final i00 = (y0 * sourceWidth + x0) * 4;
+      final i10 = (y0 * sourceWidth + x1) * 4;
+      final i01 = (y1 * sourceWidth + x0) * 4;
+      final i11 = (y1 * sourceWidth + x1) * 4;
+
       final rgbIndex = atlasIndex * 3;
-      rgb[rgbIndex] = source[sourceIndex];
-      rgb[rgbIndex + 1] = source[sourceIndex + 1];
-      rgb[rgbIndex + 2] = source[sourceIndex + 2];
+      rgb[rgbIndex] = (source[i00] * w00 +
+              source[i10] * w10 +
+              source[i01] * w01 +
+              source[i11] * w11 +
+              0.5)
+          .toInt();
+      rgb[rgbIndex + 1] = (source[i00 + 1] * w00 +
+              source[i10 + 1] * w10 +
+              source[i01 + 1] * w01 +
+              source[i11 + 1] * w11 +
+              0.5)
+          .toInt();
+      rgb[rgbIndex + 2] = (source[i00 + 2] * w00 +
+              source[i10 + 2] * w10 +
+              source[i01 + 2] * w01 +
+              source[i11 + 2] * w11 +
+              0.5)
+          .toInt();
       coverage[atlasIndex] = 255;
       sources[atlasIndex] = sourceId;
     }
   }
   return {'rgb': rgb, 'coverage': coverage, 'sources': sources};
-}
-
-class _Vec3 {
-  const _Vec3(this.x, this.y, this.z);
-  final double x;
-  final double y;
-  final double z;
 }
 
 class _Quaternion {
@@ -531,17 +594,4 @@ class _Quaternion {
   }
 
   _Quaternion conjugate() => _Quaternion(w, -x, -y, -z);
-
-  _Vec3 rotate(_Vec3 value) {
-    final t = _Vec3(
-      2 * (y * value.z - z * value.y),
-      2 * (z * value.x - x * value.z),
-      2 * (x * value.y - y * value.x),
-    );
-    return _Vec3(
-      value.x + w * t.x + y * t.z - z * t.y,
-      value.y + w * t.y + z * t.x - x * t.z,
-      value.z + w * t.z + x * t.y - y * t.x,
-    );
-  }
 }
