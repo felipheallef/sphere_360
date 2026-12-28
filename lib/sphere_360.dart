@@ -2,6 +2,7 @@ library;
 
 export 'src/logging/sphere_logger.dart';
 export 'src/capture/models/sphere_capture_session.dart';
+export 'src/capture/models/sphere_session_storage_info.dart';
 export 'src/capture/models/sphere_stored_session.dart';
 export 'src/capture/services/sphere_session_store.dart';
 export 'src/capture/services/sphere_panorama_service.dart';
@@ -14,6 +15,7 @@ export 'src/capture/domain/use_cases/delete_sphere_session.dart';
 export 'src/capture/guidance/sphere_capture_guide.dart';
 export 'src/capture/guidance/sphere_capture_stability.dart';
 export 'src/capture/presentation/sphere_capture_screen.dart';
+export 'src/capture/presentation/sphere_storage_management_screen.dart';
 export 'src/orientation/sphere_orientation.dart';
 export 'src/orientation/sphere_orientation_history.dart';
 export 'src/camera/models/camera2_models.dart';

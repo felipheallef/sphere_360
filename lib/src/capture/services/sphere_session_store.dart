@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../orientation/sphere_orientation.dart';
 import '../../camera/models/sphere_camera_calibration.dart';
 import '../models/sphere_capture_session.dart';
+import '../models/sphere_session_storage_info.dart';
 import '../models/sphere_stored_session.dart';
 
 /// Persiste e consulta as fotografias capturadas pelo plugin.
@@ -271,7 +272,8 @@ class SphereSessionStore {
                 .toList()
               ..sort();
 
-        if (frames.isEmpty) continue;
+        final hasPanorama = await panorama.exists();
+        if (frames.isEmpty && !hasPanorama) continue;
         seenIds.add(id);
 
         final modifiedAt = await _latestModification(files, entry);
@@ -283,7 +285,7 @@ class SphereSessionStore {
             framePaths: List.unmodifiable(frames),
             modifiedAt: modifiedAt,
             createdAt: createdAt,
-            panoramaPath: await panorama.exists() ? panorama.path : null,
+            panoramaPath: hasPanorama ? panorama.path : null,
             enhancedPanoramaPath: await enhancedPanorama.exists()
                 ? enhancedPanorama.path
                 : null,
@@ -295,6 +297,245 @@ class SphereSessionStore {
 
     result.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
     return List.unmodifiable(result);
+  }
+
+  /// Calcula o detalhamento de armazenamento (panorama, frames, relatórios e
+  /// arquivos individuais) para uma sessão específica.
+  Future<SphereSessionStorageInfo?> getSessionStorageInfo(
+    String sessionId,
+  ) async {
+    if (sessionId.trim().isEmpty ||
+        sessionId.contains('/') ||
+        sessionId.contains('\\')) {
+      throw ArgumentError.value(
+        sessionId,
+        'sessionId',
+        'identificador inválido',
+      );
+    }
+    for (final sessions in await _knownSessionDirectories()) {
+      final directory = Directory('${sessions.path}/$sessionId');
+      if (await directory.exists()) {
+        return _inspectSessionDirectory(sessionId, directory);
+      }
+    }
+    return null;
+  }
+
+  /// Lista o detalhamento de uso de disco de todas as sessões persistidas,
+  /// ordenadas da maior para a menor (ou por data de modificação).
+  Future<List<SphereSessionStorageInfo>> listSessionStorageInfo({
+    bool sortBySizeDescending = true,
+  }) async {
+    final result = <SphereSessionStorageInfo>[];
+    final seenIds = <String>{};
+
+    for (final sessions in await _knownSessionDirectories()) {
+      final entries = await sessions.list().toList();
+      for (final entry in entries.whereType<Directory>()) {
+        final pathSegments = entry.uri.pathSegments
+            .where((segment) => segment.isNotEmpty)
+            .toList(growable: false);
+        final id = pathSegments.isEmpty ? entry.path : pathSegments.last;
+        if (seenIds.contains(id)) continue;
+
+        final info = await _inspectSessionDirectory(id, entry);
+        if (info == null) continue;
+        seenIds.add(id);
+        result.add(info);
+      }
+    }
+
+    if (sortBySizeDescending) {
+      result.sort((a, b) {
+        final bySize = b.totalBytes.compareTo(a.totalBytes);
+        return bySize != 0 ? bySize : b.modifiedAt.compareTo(a.modifiedAt);
+      });
+    } else {
+      result.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
+    }
+    return List.unmodifiable(result);
+  }
+
+  /// Remove os frames crus (`frame_*.jpg`) e relatórios/máscaras diagnósticas
+  /// de uma sessão, preservando o `panorama.jpg` final (e `session.json` para
+  /// metadados de data/modo). Retorna o total de bytes liberados.
+  ///
+  /// Por segurança, não remove frames se o `panorama.jpg` ainda não existir.
+  Future<int> deleteRawFrames(String sessionId) async {
+    if (sessionId.trim().isEmpty ||
+        sessionId.contains('/') ||
+        sessionId.contains('\\')) {
+      throw ArgumentError.value(
+        sessionId,
+        'sessionId',
+        'identificador inválido',
+      );
+    }
+
+    var freedBytes = 0;
+    for (final sessions in await _knownSessionDirectories()) {
+      final directory = Directory('${sessions.path}/$sessionId');
+      if (!await directory.exists()) continue;
+      final panorama = File('${directory.path}/panorama.jpg');
+      if (!await panorama.exists()) continue;
+
+      final entities = await directory.list().toList();
+      for (final entity in entities) {
+        final name = entity.uri.pathSegments
+            .where((segment) => segment.isNotEmpty)
+            .last
+            .toLowerCase();
+        if (name == 'panorama.jpg' || name == 'session.json') continue;
+
+        if (entity is File) {
+          final size = await entity.length();
+          await entity.delete();
+          freedBytes += size;
+        } else if (entity is Directory) {
+          freedBytes += await _directorySize(entity);
+          await entity.delete(recursive: true);
+        }
+      }
+    }
+    return freedBytes;
+  }
+
+  Future<SphereSessionStorageInfo?> _inspectSessionDirectory(
+    String sessionId,
+    Directory directory,
+  ) async {
+    final entities = await directory.list().toList();
+    if (entities.isEmpty) return null;
+
+    var panoramaBytes = 0;
+    var framesBytes = 0;
+    var reportsBytes = 0;
+    var otherBytes = 0;
+    var frameCount = 0;
+    var reportCount = 0;
+    String? panoramaPath;
+    String? firstFramePath;
+    final items = <SphereStorageFileItem>[];
+
+    const generatedAuxiliaryNames = {
+      'panorama_blend.jpg',
+      'panorama_max.jpg',
+      'panorama_reference_sem_pdi.jpg',
+      'panorama_reference_pdi.jpg',
+      'panorama_ai.jpg',
+    };
+
+    for (final entity in entities) {
+      final segments = entity.uri.pathSegments
+          .where((segment) => segment.isNotEmpty)
+          .toList(growable: false);
+      final name = segments.isEmpty ? entity.path : segments.last;
+      final lower = name.toLowerCase();
+
+      if (entity is Directory) {
+        final dirBytes = await _directorySize(entity);
+        otherBytes += dirBytes;
+        items.add(
+          SphereStorageFileItem(
+            name: '$name/',
+            path: entity.path,
+            bytes: dirBytes,
+            category: SphereStorageFileCategory.other,
+          ),
+        );
+        continue;
+      }
+      if (entity is! File) continue;
+
+      final size = await entity.length();
+      if (lower == 'panorama.jpg') {
+        panoramaPath = entity.path;
+        panoramaBytes += size;
+        items.add(
+          SphereStorageFileItem(
+            name: name,
+            path: entity.path,
+            bytes: size,
+            category: SphereStorageFileCategory.panorama,
+          ),
+        );
+      } else if (lower.endsWith('.jpg') &&
+          !generatedAuxiliaryNames.contains(lower)) {
+        frameCount++;
+        framesBytes += size;
+        if (firstFramePath == null || entity.path.compareTo(firstFramePath) < 0) {
+          firstFramePath = entity.path;
+        }
+        items.add(
+          SphereStorageFileItem(
+            name: name,
+            path: entity.path,
+            bytes: size,
+            category: SphereStorageFileCategory.frame,
+          ),
+        );
+      } else if (lower.endsWith('.json')) {
+        reportCount++;
+        reportsBytes += size;
+        items.add(
+          SphereStorageFileItem(
+            name: name,
+            path: entity.path,
+            bytes: size,
+            category: SphereStorageFileCategory.report,
+          ),
+        );
+      } else {
+        otherBytes += size;
+        items.add(
+          SphereStorageFileItem(
+            name: name,
+            path: entity.path,
+            bytes: size,
+            category: SphereStorageFileCategory.other,
+          ),
+        );
+      }
+    }
+
+    if (panoramaPath == null && frameCount == 0) return null;
+
+    items.sort((a, b) {
+      final byCategory = a.category.index.compareTo(b.category.index);
+      return byCategory != 0 ? byCategory : b.bytes.compareTo(a.bytes);
+    });
+
+    final modifiedAt = await _latestModification(entities, directory);
+    final createdAt = await _readCreatedAt(directory);
+    final capturePlanId = await _readCapturePlanId(directory);
+
+    return SphereSessionStorageInfo(
+      sessionId: sessionId,
+      directoryPath: directory.path,
+      modifiedAt: modifiedAt,
+      createdAt: createdAt,
+      panoramaPath: panoramaPath,
+      thumbnailPath: panoramaPath ?? firstFramePath,
+      capturePlanId: capturePlanId,
+      panoramaBytes: panoramaBytes,
+      framesBytes: framesBytes,
+      reportsBytes: reportsBytes,
+      otherBytes: otherBytes,
+      frameCount: frameCount,
+      reportCount: reportCount,
+      files: List.unmodifiable(items),
+    );
+  }
+
+  Future<int> _directorySize(Directory directory) async {
+    var total = 0;
+    await for (final entity in directory.list(recursive: true)) {
+      if (entity is File) {
+        total += await entity.length();
+      }
+    }
+    return total;
   }
 
   Future<List<Directory>> _knownSessionDirectories() async {

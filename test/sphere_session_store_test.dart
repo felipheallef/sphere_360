@@ -200,4 +200,45 @@ void main() {
       expect(await postDir.exists(), isFalse);
     },
   );
+
+  test(
+    'storage info detalha tamanhos e deleteRawFrames preserva panorama.jpg',
+    () async {
+      final sessionStore = store();
+      await createSession(sessionStore, 'storage_case');
+      final directory = await sessionStore.sessionDirectory('storage_case');
+
+      final frame1 = File('${directory.path}/frame_1.jpg');
+      final frame2 = File('${directory.path}/frame_2.jpg');
+      final panorama = File('${directory.path}/panorama.jpg');
+      final report = File('${directory.path}/composition_report.json');
+
+      await frame1.writeAsBytes(List<int>.filled(1000, 1));
+      await frame2.writeAsBytes(List<int>.filled(2000, 2));
+      await panorama.writeAsBytes(List<int>.filled(500, 3));
+      await report.writeAsString('{"width":4096}');
+
+      final info = await sessionStore.getSessionStorageInfo('storage_case');
+      expect(info, isNotNull);
+      expect(info!.panoramaBytes, 500);
+      expect(info.framesBytes, 3000);
+      expect(info.frameCount, 2);
+      expect(info.hasPanorama, isTrue);
+      expect(info.reclaimableBytes, 3000 + await report.length());
+
+      final freed = await sessionStore.deleteRawFrames('storage_case');
+      expect(freed, info.reclaimableBytes);
+      expect(await panorama.exists(), isTrue);
+      expect(await frame1.exists(), isFalse);
+      expect(await frame2.exists(), isFalse);
+      expect(await report.exists(), isFalse);
+
+      // A sessão deve continuar visível na galeria mesmo sem frames crus.
+      final listed = await sessionStore.listSessions();
+      expect(listed.length, 1);
+      expect(listed.single.id, 'storage_case');
+      expect(listed.single.panoramaPath, panorama.path);
+      expect(listed.single.frameCount, 0);
+    },
+  );
 }

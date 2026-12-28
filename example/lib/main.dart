@@ -267,6 +267,17 @@ class _DemoHomeScreenState extends State<DemoHomeScreen> {
       ),
       actions: [
         IconButton(
+          tooltip: 'Gerenciar armazenamento',
+          onPressed: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => SphereStorageManagementScreen(
+                onStorageChanged: () => _sessionsCubit.load(refreshing: true),
+              ),
+            ),
+          ),
+          icon: const Icon(Icons.storage_rounded),
+        ),
+        IconButton(
           tooltip: 'Logs (Talker)',
           onPressed: () => Navigator.of(context).push(
             MaterialPageRoute<void>(
