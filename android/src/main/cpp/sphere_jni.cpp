@@ -214,4 +214,81 @@ Java_com_example_sphere_1360_SphereNativeCore_nativeBundleAdjustJoint(
     env->ReleaseDoubleArrayElements(outFocalScaleArr, outF, 0);
 }
 
+JNIEXPORT jint JNICALL
+Java_com_example_sphere_1360_SphereNativeCore_nativeExtractFeatures(
+    JNIEnv* env, jobject,
+    jbyteArray grayArr, jint width, jint height,
+    jint maxFeatures, jint gridBuckets,
+    jfloatArray outXyArr, jbyteArray outDescArr) {
+    jbyte* gray = env->GetByteArrayElements(grayArr, nullptr);
+    jfloat* outXy = env->GetFloatArrayElements(outXyArr, nullptr);
+    jbyte* outDesc = env->GetByteArrayElements(outDescArr, nullptr);
+
+    jint count = sphere_extract_features(
+        reinterpret_cast<const uint8_t*>(gray),
+        width, height, maxFeatures, gridBuckets,
+        outXy, reinterpret_cast<uint8_t*>(outDesc));
+
+    env->ReleaseByteArrayElements(grayArr, gray, JNI_ABORT);
+    env->ReleaseFloatArrayElements(outXyArr, outXy, 0);
+    env->ReleaseByteArrayElements(outDescArr, outDesc, 0);
+    return count;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_example_sphere_1360_SphereNativeCore_nativeMatchDescriptors(
+    JNIEnv* env, jobject,
+    jint countA, jbyteArray descAArr,
+    jint countB, jbyteArray descBArr,
+    jfloat ratioTest, jint maxHamming,
+    jintArray outIdxAArr, jintArray outIdxBArr) {
+    jbyte* dA = env->GetByteArrayElements(descAArr, nullptr);
+    jbyte* dB = env->GetByteArrayElements(descBArr, nullptr);
+    jint* outA = env->GetIntArrayElements(outIdxAArr, nullptr);
+    jint* outB = env->GetIntArrayElements(outIdxBArr, nullptr);
+
+    jint matched = sphere_match_descriptors(
+        countA, reinterpret_cast<const uint8_t*>(dA),
+        countB, reinterpret_cast<const uint8_t*>(dB),
+        ratioTest, maxHamming,
+        reinterpret_cast<int32_t*>(outA),
+        reinterpret_cast<int32_t*>(outB));
+
+    env->ReleaseByteArrayElements(descAArr, dA, JNI_ABORT);
+    env->ReleaseByteArrayElements(descBArr, dB, JNI_ABORT);
+    env->ReleaseIntArrayElements(outIdxAArr, outA, 0);
+    env->ReleaseIntArrayElements(outIdxBArr, outB, 0);
+    return matched;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_example_sphere_1360_SphereNativeCore_nativeEstimateSeamFlow(
+    JNIEnv* env, jobject,
+    jbyteArray priArr, jbyteArray secArr, jbyteArray bandArr,
+    jint width, jint height, jfloat maxFlowPx,
+    jfloatArray outDxArr, jfloatArray outDyArr, jfloatArray outMeanMagArr) {
+    jbyte* pri = env->GetByteArrayElements(priArr, nullptr);
+    jbyte* sec = env->GetByteArrayElements(secArr, nullptr);
+    jbyte* band = env->GetByteArrayElements(bandArr, nullptr);
+    jfloat* dx = env->GetFloatArrayElements(outDxArr, nullptr);
+    jfloat* dy = env->GetFloatArrayElements(outDyArr, nullptr);
+    jfloat* meanMag = env->GetFloatArrayElements(outMeanMagArr, nullptr);
+
+    float m = 0.0f;
+    jint active = sphere_estimate_seam_flow(
+        reinterpret_cast<const uint8_t*>(pri),
+        reinterpret_cast<const uint8_t*>(sec),
+        reinterpret_cast<const uint8_t*>(band),
+        width, height, maxFlowPx, dx, dy, &m);
+    meanMag[0] = m;
+
+    env->ReleaseByteArrayElements(priArr, pri, JNI_ABORT);
+    env->ReleaseByteArrayElements(secArr, sec, JNI_ABORT);
+    env->ReleaseByteArrayElements(bandArr, band, JNI_ABORT);
+    env->ReleaseFloatArrayElements(outDxArr, dx, 0);
+    env->ReleaseFloatArrayElements(outDyArr, dy, 0);
+    env->ReleaseFloatArrayElements(outMeanMagArr, meanMag, 0);
+    return active;
+}
+
 }  // extern "C"

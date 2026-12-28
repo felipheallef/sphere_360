@@ -1,25 +1,18 @@
 package com.example.sphere_360
 
-import org.opencv.android.OpenCVLoader
-import org.opencv.core.CvType
-import org.opencv.core.Mat
-import org.opencv.video.DISOpticalFlow
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Alinhamento elástico local na faixa de emenda via DIS Optical Flow
- * (Kroeger et al., ECCV 2016: "Fast Optical Flow using Dense Inverse Search").
+ * Alinhamento elástico local na faixa de emenda via Lucas-Kanade Piramidal
+ * (Bouguet, 2001) implementado em C++17 puro (`libsphere_core.so`, zero OpenCV).
  *
  * Calcula um campo de deslocamento denso e suave (dx, dy) em baixa resolução
  * apenas na faixa de sobreposição da emenda (seamBand), mapeando pixels da
  * imagem secundária para a geometria da imagem primária:
  *   secondary(x + dx, y + dy) ≈ primary(x, y)
- *
- * Fora da faixa de emenda, ambas as imagens são preenchidas com a primária para
- * garantir condição de contorno nula (flow -> 0) sem degraus artificiais.
  */
 internal object SphereSeamFlowAligner {
 
@@ -33,9 +26,9 @@ internal object SphereSeamFlowAligner {
     )
 
     /**
-     * Estima o campo de fluxo elástico `(dx, dy)` em pixels da grade `lowW × lowH`.
-     * Retorna `null` com segurança se OpenCV nativo não estiver disponível (ex.: JVM
-     * em testes unitários) ou se não houver pixels suficientes na faixa de emenda.
+     * Estima o campo de fluxo elástico `(dx, dy)` em pixels da grade `lowW × lowH`
+     * usando o núcleo nativo C++17. Retorna `null` com segurança se a biblioteca
+     * nativa não estiver carregada (ex.: JVM em testes unitários).
      */
     fun estimate(
         primaryLuma: ByteArray,
@@ -49,44 +42,33 @@ internal object SphereSeamFlowAligner {
         if (count <= 0 || primaryLuma.size != count || secondaryLuma.size != count || inBand.size != count) {
             return null
         }
+        if (!SphereNativeCore.isAvailable) return null
+        val bandBytes = ByteArray(count)
         var bandCount = 0
         for (p in 0 until count) {
-            if (inBand[p]) bandCount++
+            if (inBand[p]) {
+                bandBytes[p] = 1
+                bandCount++
+            }
         }
         if (bandCount < 32) return null
 
-        val opencvReady = try {
-            OpenCVLoader.initLocal()
-        } catch (_: Throwable) {
-            false
-        }
-        if (!opencvReady) return null
-
-        val matPrimary = Mat(height, width, CvType.CV_8UC1)
-        val matSecondary = Mat(height, width, CvType.CV_8UC1)
-        val flowMat = Mat(height, width, CvType.CV_32FC2)
-        try {
-            matPrimary.put(0, 0, primaryLuma)
-            matSecondary.put(0, 0, secondaryLuma)
-            val dis = DISOpticalFlow.create(DISOpticalFlow.PRESET_MEDIUM)
-            dis.calc(matPrimary, matSecondary, flowMat)
-
-            val raw = FloatArray(count * 2)
-            flowMat.get(0, 0, raw)
-            return postProcessFlow(
-                rawInterleaved = raw,
-                inBand = inBand,
-                width = width,
-                height = height,
-                maxFlowLowPx = maxFlowLowPx,
-            )
-        } catch (_: Throwable) {
-            return null
-        } finally {
-            matPrimary.release()
-            matSecondary.release()
-            flowMat.release()
-        }
+        val outDx = FloatArray(count)
+        val outDy = FloatArray(count)
+        val outMean = FloatArray(1)
+        val active = SphereNativeCore.nativeEstimateSeamFlow(
+            primaryLuma, secondaryLuma, bandBytes, width, height, maxFlowLowPx,
+            outDx, outDy, outMean
+        )
+        if (active <= 0) return null
+        return FlowField(
+            width = width,
+            height = height,
+            dx = outDx,
+            dy = outDy,
+            activePixels = active,
+            meanMagnitudeLowPx = outMean[0],
+        )
     }
 
     /**

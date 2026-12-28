@@ -1,5 +1,6 @@
 #include "sphere_core.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -263,6 +264,66 @@ static void testGraphCutTripleJunctionAndBorderHalo() {
     std::cout << "[PASS] testBrownConradyRoundtrip\n";
 }
 
+static void testFeaturesAndSeamFlow() {
+    // 1) Create a rich textured 160x120 synthetic image and a shifted/rotated copy.
+    const int w = 160, h = 120;
+    std::vector<uint8_t> imgA(w * h, 0), imgB(w * h, 0);
+    auto synth = [&](float x, float y) -> uint8_t {
+        float v = 128.0f
+            + 55.0f * std::sin(x * 0.23f) * std::cos(y * 0.19f)
+            + 40.0f * std::sin((x * 0.41f + y * 0.37f))
+            + 25.0f * (((static_cast<int>(x / 12) + static_cast<int>(y / 12)) & 1) ? 1.0f : -1.0f);
+        return static_cast<uint8_t>(std::clamp(static_cast<int>(v), 0, 255));
+    };
+    const float shiftX = 6.0f, shiftY = -4.0f;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            imgA[y * w + x] = synth(static_cast<float>(x), static_cast<float>(y));
+            imgB[y * w + x] = synth(static_cast<float>(x) - shiftX, static_cast<float>(y) - shiftY);
+        }
+    }
+
+    const int maxFeat = 400;
+    std::vector<float> xyA(maxFeat * 2), xyB(maxFeat * 2);
+    std::vector<uint8_t> dA(maxFeat * 32), dB(maxFeat * 32);
+    int nA = sphere_extract_features(imgA.data(), w, h, maxFeat, 4, xyA.data(), dA.data());
+    int nB = sphere_extract_features(imgB.data(), w, h, maxFeat, 4, xyB.data(), dB.data());
+    assert(nA >= 40 && nB >= 40);
+
+    std::vector<int32_t> mA(nA), mB(nA);
+    int nMatch = sphere_match_descriptors(nA, dA.data(), nB, dB.data(), 0.80f, 64, mA.data(), mB.data());
+    assert(nMatch >= 20);
+    int correct = 0;
+    for (int i = 0; i < nMatch; ++i) {
+        float dx = xyB[mB[i] * 2] - xyA[mA[i] * 2];
+        float dy = xyB[mB[i] * 2 + 1] - xyA[mA[i] * 2 + 1];
+        if (std::abs(dx - shiftX) < 2.0f && std::abs(dy - shiftY) < 2.0f) correct++;
+    }
+    assert(correct >= 15);
+    std::cout << "[PASS] testFeaturesAndMatcher (nA=" << nA << ", nB=" << nB << ", matches=" << nMatch << ", correct=" << correct << ")\n";
+
+    // 2) Pyramidal Lucas-Kanade seam flow recovery: secondary(x + dx, y + dy) = primary(x, y)
+    const int fw = 96, fh = 48, fn = fw * fh;
+    std::vector<uint8_t> pri(fn), sec(fn), band(fn, 0);
+    const float trueDx = 2.5f, trueDy = -1.5f;
+    for (int y = 0; y < fh; ++y) {
+        for (int x = 0; x < fw; ++x) {
+            pri[y * fw + x] = synth(static_cast<float>(x) * 1.5f, static_cast<float>(y) * 1.5f);
+            sec[y * fw + x] = synth((static_cast<float>(x) - trueDx) * 1.5f, (static_cast<float>(y) - trueDy) * 1.5f);
+            if (x >= 36 && x <= 60 && y >= 10 && y <= 38) band[y * fw + x] = 1;
+        }
+    }
+    std::vector<float> outDx(fn), outDy(fn);
+    float meanMag = 0.0f;
+    int active = sphere_estimate_seam_flow(pri.data(), sec.data(), band.data(), fw, fh, 5.0f, outDx.data(), outDy.data(), &meanMag);
+    assert(active > 200);
+    // Check center of band
+    int cp = 24 * fw + 48;
+    assert(std::abs(outDx[cp] - trueDx) < 0.6f);
+    assert(std::abs(outDy[cp] - trueDy) < 0.6f);
+    std::cout << "[PASS] testSeamFlowPyrLK (est=" << outDx[cp] << "," << outDy[cp] << " vs " << trueDx << "," << trueDy << ")\n";
+}
+
 int main() {
     std::cout << "Testing " << sphere_core_version() << "...\n";
     testVignette();
@@ -270,6 +331,7 @@ int main() {
     testGraphCutTripleJunctionAndBorderHalo();
     testMultiBandAndNadir();
     testRansacAndJointBA();
+    testFeaturesAndSeamFlow();
     std::cout << "ALL C++17 CORE TESTS PASSED!\n";
     return 0;
 }

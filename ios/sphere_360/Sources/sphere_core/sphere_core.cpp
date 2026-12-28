@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <queue>
 #include <vector>
@@ -463,7 +464,551 @@ void sphere_undistort_point(
 }
 
 const char* sphere_core_version(void) {
-    return "sphere_360_cpp17_v1.1";
+    return "sphere_360_cpp17_v2.0_zero_opencv";
+}
+
+// ============================================================================
+// 4. Multi-scale FAST-9 + Harris + rBRIEF (Rublee et al., ICCV 2011)
+// ============================================================================
+
+namespace {
+
+struct BriefPair {
+    int8_t x1, y1, x2, y2;
+};
+
+const std::array<BriefPair, 256>& briefPattern() {
+    static const std::array<BriefPair, 256> pat = []() {
+        std::array<BriefPair, 256> p{};
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        auto nextCoord = [&]() -> int8_t {
+            // Sum of 3 uniforms approximates Gaussian inside [-12, 12].
+            int acc = 0;
+            for (int k = 0; k < 3; ++k) {
+                rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                acc += static_cast<int>((rng >> 33) % 9) - 4;
+            }
+            return static_cast<int8_t>(std::clamp(acc, -12, 12));
+        };
+        for (int i = 0; i < 256; ++i) {
+            int8_t x1 = nextCoord(), y1 = nextCoord();
+            int8_t x2 = nextCoord(), y2 = nextCoord();
+            if (x1 == x2 && y1 == y2) x2 = static_cast<int8_t>(x2 < 12 ? x2 + 1 : x2 - 1);
+            p[i] = {x1, y1, x2, y2};
+        }
+        return p;
+    }();
+    return pat;
+}
+
+std::vector<uint8_t> resizeGrayBilinear(
+    const uint8_t* src, int sw, int sh, int dw, int dh) {
+    std::vector<uint8_t> dst(static_cast<size_t>(dw) * dh);
+    float rx = static_cast<float>(sw) / static_cast<float>(dw);
+    float ry = static_cast<float>(sh) / static_cast<float>(dh);
+    for (int y = 0; y < dh; ++y) {
+        float fy = (y + 0.5f) * ry - 0.5f;
+        int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
+        int y1 = std::min(sh - 1, y0 + 1);
+        float ty = std::clamp(fy - y0, 0.0f, 1.0f);
+        int dRow = y * dw;
+        for (int x = 0; x < dw; ++x) {
+            float fx = (x + 0.5f) * rx - 0.5f;
+            int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
+            int x1 = std::min(sw - 1, x0 + 1);
+            float tx = std::clamp(fx - x0, 0.0f, 1.0f);
+            float v00 = src[y0 * sw + x0];
+            float v10 = src[y0 * sw + x1];
+            float v01 = src[y1 * sw + x0];
+            float v11 = src[y1 * sw + x1];
+            float val = (v00 * (1.0f - tx) + v10 * tx) * (1.0f - ty) +
+                        (v01 * (1.0f - tx) + v11 * tx) * ty;
+            dst[dRow + x] = static_cast<uint8_t>(std::clamp(static_cast<int>(val + 0.5f), 0, 255));
+        }
+    }
+    return dst;
+}
+
+std::vector<uint8_t> boxBlur5x5(const uint8_t* src, int w, int h) {
+    std::vector<uint16_t> tmp(static_cast<size_t>(w) * h, 0);
+    for (int y = 0; y < h; ++y) {
+        int row = y * w;
+        for (int x = 0; x < w; ++x) {
+            int sum = 0;
+            for (int dx = -2; dx <= 2; ++dx) {
+                sum += src[row + std::clamp(x + dx, 0, w - 1)];
+            }
+            tmp[row + x] = static_cast<uint16_t>(sum);
+        }
+    }
+    std::vector<uint8_t> out(static_cast<size_t>(w) * h, 0);
+    for (int y = 0; y < h; ++y) {
+        int row = y * w;
+        for (int x = 0; x < w; ++x) {
+            int sum = 0;
+            for (int dy = -2; dy <= 2; ++dy) {
+                sum += tmp[std::clamp(y + dy, 0, h - 1) * w + x];
+            }
+            out[row + x] = static_cast<uint8_t>((sum + 12) / 25);
+        }
+    }
+    return out;
+}
+
+inline int fast9Score(const uint8_t* img, int w, int x, int y, int thresh) {
+    static constexpr int cx[16] = {0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1};
+    static constexpr int cy[16] = {-3, -3, -2, -1, 0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3};
+    int center = img[y * w + x];
+    int hi = center + thresh;
+    int lo = center - thresh;
+
+    // Quick cardinal pre-reject (1, 5, 9, 13 -> indices 0, 4, 8, 12)
+    int c0 = img[(y - 3) * w + x];
+    int c4 = img[y * w + (x + 3)];
+    int c8 = img[(y + 3) * w + x];
+    int c12 = img[y * w + (x - 3)];
+    int countHi = (c0 > hi) + (c4 > hi) + (c8 > hi) + (c12 > hi);
+    int countLo = (c0 < lo) + (c4 < lo) + (c8 < lo) + (c12 < lo);
+    if (countHi < 2 && countLo < 2) return 0;
+
+    int vals[16];
+    for (int i = 0; i < 16; ++i) vals[i] = img[(y + cy[i]) * w + (x + cx[i])];
+
+    int runHi = 0, maxHi = 0;
+    int runLo = 0, maxLo = 0;
+    for (int i = 0; i < 24; ++i) {
+        int v = vals[i & 15];
+        if (v > hi) { if (++runHi > maxHi) maxHi = runHi; } else { runHi = 0; }
+        if (v < lo) { if (++runLo > maxLo) maxLo = runLo; } else { runLo = 0; }
+    }
+    if (maxHi < 9 && maxLo < 9) return 0;
+
+    int score = 0;
+    for (int i = 0; i < 16; ++i) score += std::abs(vals[i] - center);
+    return score;
+}
+
+inline float harrisResponse(const uint8_t* img, int w, int x, int y) {
+    float sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
+    for (int dy = -2; dy <= 2; ++dy) {
+        int r = (y + dy) * w;
+        int ru = (y + dy - 1) * w;
+        int rd = (y + dy + 1) * w;
+        for (int dx = -2; dx <= 2; ++dx) {
+            int xx = x + dx;
+            float gx = static_cast<float>(img[r + xx + 1]) - static_cast<float>(img[r + xx - 1]);
+            float gy = static_cast<float>(img[rd + xx]) - static_cast<float>(img[ru + xx]);
+            sxx += gx * gx;
+            syy += gy * gy;
+            sxy += gx * gy;
+        }
+    }
+    float det = sxx * syy - sxy * sxy;
+    float tr = sxx + syy;
+    return det - 0.04f * tr * tr;
+}
+
+inline float intensityCentroidAngle(const uint8_t* img, int w, int x, int y) {
+    float m10 = 0.0f, m01 = 0.0f;
+    for (int dy = -12; dy <= 12; ++dy) {
+        int r = (y + dy) * w;
+        int maxDx = static_cast<int>(std::sqrt(144 - dy * dy));
+        for (int dx = -maxDx; dx <= maxDx; ++dx) {
+            float v = static_cast<float>(img[r + x + dx]);
+            m10 += dx * v;
+            m01 += dy * v;
+        }
+    }
+    return std::atan2(m01, m10);
+}
+
+inline int popcount64(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(v);
+#else
+    int c = 0;
+    while (v) { v &= (v - 1); ++c; }
+    return c;
+#endif
+}
+
+inline float sampleBilinearWrap(const std::vector<float>& img, int w, int h, float x, float y) {
+    float sx = std::fmod(x, static_cast<float>(w));
+    if (sx < 0.0f) sx += w;
+    float sy = std::clamp(y, 0.0f, static_cast<float>(h - 1));
+    int x0 = static_cast<int>(sx) % w;
+    int x1 = (x0 + 1) % w;
+    int y0 = std::clamp(static_cast<int>(sy), 0, h - 1);
+    int y1 = std::min(h - 1, y0 + 1);
+    float fx = sx - static_cast<int>(sx);
+    float fy = sy - y0;
+    float v00 = img[y0 * w + x0];
+    float v10 = img[y0 * w + x1];
+    float v01 = img[y1 * w + x0];
+    float v11 = img[y1 * w + x1];
+    return (v00 * (1.0f - fx) + v10 * fx) * (1.0f - fy) +
+           (v01 * (1.0f - fx) + v11 * fx) * fy;
+}
+
+std::vector<float> smoothFlowField(const std::vector<float>& src, int w, int h, int iterations) {
+    std::vector<float> cur = src;
+    std::vector<float> tmp(src.size(), 0.0f);
+    for (int it = 0; it < iterations; ++it) {
+        for (int y = 0; y < h; ++y) {
+            int row = y * w;
+            for (int x = 0; x < w; ++x) {
+                int xl = (x == 0) ? (w - 1) : (x - 1);
+                int xr = (x == w - 1) ? 0 : (x + 1);
+                tmp[row + x] = 0.25f * cur[row + xl] + 0.5f * cur[row + x] + 0.25f * cur[row + xr];
+            }
+        }
+        for (int y = 0; y < h; ++y) {
+            int row = y * w;
+            int up = std::max(0, y - 1) * w;
+            int dn = std::min(h - 1, y + 1) * w;
+            for (int x = 0; x < w; ++x) {
+                cur[row + x] = 0.25f * tmp[up + x] + 0.5f * tmp[row + x] + 0.25f * tmp[dn + x];
+            }
+        }
+    }
+    return cur;
+}
+
+}  // namespace
+
+int32_t sphere_extract_features(
+    const uint8_t* gray,
+    int32_t width,
+    int32_t height,
+    int32_t max_features,
+    int32_t grid_buckets,
+    float* out_xy,
+    uint8_t* out_desc_32b) {
+    if (!gray || !out_xy || !out_desc_32b || width < 40 || height < 40 || max_features <= 0) {
+        return 0;
+    }
+
+    struct Keypoint {
+        float x;
+        float y;
+        float response;
+        std::array<uint8_t, 32> desc;
+    };
+
+    const auto& pat = briefPattern();
+    constexpr float kScales[4] = {1.0f, 0.8f, 0.64f, 0.512f};
+    std::vector<Keypoint> allKps;
+    allKps.reserve(static_cast<size_t>(max_features) * 3);
+
+    for (float scale : kScales) {
+        int sw = static_cast<int>(std::lround(width * scale));
+        int sh = static_cast<int>(std::lround(height * scale));
+        if (sw < 40 || sh < 40) break;
+
+        std::vector<uint8_t> scaled;
+        const uint8_t* levelImg = gray;
+        if (scale < 0.999f) {
+            scaled = resizeGrayBilinear(gray, width, height, sw, sh);
+            levelImg = scaled.data();
+        }
+        auto blurred = boxBlur5x5(levelImg, sw, sh);
+
+        const int margin = 16;
+        std::vector<int> scores(static_cast<size_t>(sw) * sh, 0);
+        int rawCount = 0;
+        for (int thresh : {18, 10}) {
+            rawCount = 0;
+            std::fill(scores.begin(), scores.end(), 0);
+            for (int y = margin; y < sh - margin; ++y) {
+                int row = y * sw;
+                for (int x = margin; x < sw - margin; ++x) {
+                    int sc = fast9Score(levelImg, sw, x, y, thresh);
+                    if (sc > 0) {
+                        scores[row + x] = sc;
+                        rawCount++;
+                    }
+                }
+            }
+            if (rawCount >= 180) break;
+        }
+        if (rawCount == 0) continue;
+
+        const float invScale = 1.0f / scale;
+        for (int y = margin; y < sh - margin; ++y) {
+            int row = y * sw;
+            for (int x = margin; x < sw - margin; ++x) {
+                int sc = scores[row + x];
+                if (sc == 0) continue;
+                // 3x3 Non-Maximum Suppression
+                bool isMax = true;
+                for (int dy = -1; dy <= 1 && isMax; ++dy) {
+                    int nr = (y + dy) * sw;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        if (scores[nr + x + dx] > sc) { isMax = false; break; }
+                    }
+                }
+                if (!isMax) continue;
+
+                float hr = harrisResponse(levelImg, sw, x, y);
+                if (hr <= 0.0f) continue;
+
+                float angle = intensityCentroidAngle(blurred.data(), sw, x, y);
+                float ca = std::cos(angle);
+                float sa = std::sin(angle);
+
+                Keypoint kp{};
+                kp.x = x * invScale;
+                kp.y = y * invScale;
+                kp.response = hr;
+                kp.desc.fill(0);
+
+                for (int bit = 0; bit < 256; ++bit) {
+                    const auto& bp = pat[bit];
+                    int rx1 = std::clamp(x + static_cast<int>(std::lround(bp.x1 * ca - bp.y1 * sa)), 0, sw - 1);
+                    int ry1 = std::clamp(y + static_cast<int>(std::lround(bp.x1 * sa + bp.y1 * ca)), 0, sh - 1);
+                    int rx2 = std::clamp(x + static_cast<int>(std::lround(bp.x2 * ca - bp.y2 * sa)), 0, sw - 1);
+                    int ry2 = std::clamp(y + static_cast<int>(std::lround(bp.x2 * sa + bp.y2 * ca)), 0, sh - 1);
+                    if (blurred[ry1 * sw + rx1] < blurred[ry2 * sw + rx2]) {
+                        kp.desc[bit >> 3] |= static_cast<uint8_t>(1u << (bit & 7));
+                    }
+                }
+                allKps.push_back(kp);
+            }
+        }
+    }
+
+    if (allKps.empty()) return 0;
+
+    // Spatial Grid Bucketing (grid x grid cells)
+    int grid = std::max(1, grid_buckets);
+    int perCellCap = std::max(4, max_features / (grid * grid));
+    std::vector<std::vector<size_t>> buckets(static_cast<size_t>(grid) * grid);
+    for (size_t i = 0; i < allKps.size(); ++i) {
+        int cx = std::clamp(static_cast<int>((allKps[i].x / width) * grid), 0, grid - 1);
+        int cy = std::clamp(static_cast<int>((allKps[i].y / height) * grid), 0, grid - 1);
+        buckets[cy * grid + cx].push_back(i);
+    }
+
+    std::vector<size_t> selected;
+    selected.reserve(static_cast<size_t>(max_features));
+    for (auto& cell : buckets) {
+        if (cell.empty()) continue;
+        std::sort(cell.begin(), cell.end(), [&](size_t a, size_t b) {
+            return allKps[a].response > allKps[b].response;
+        });
+        size_t take = std::min(cell.size(), static_cast<size_t>(perCellCap));
+        for (size_t k = 0; k < take; ++k) selected.push_back(cell[k]);
+    }
+    if (static_cast<int>(selected.size()) > max_features) {
+        std::sort(selected.begin(), selected.end(), [&](size_t a, size_t b) {
+            return allKps[a].response > allKps[b].response;
+        });
+        selected.resize(static_cast<size_t>(max_features));
+    }
+
+    for (size_t i = 0; i < selected.size(); ++i) {
+        const auto& kp = allKps[selected[i]];
+        out_xy[i * 2] = kp.x;
+        out_xy[i * 2 + 1] = kp.y;
+        std::memcpy(out_desc_32b + i * 32, kp.desc.data(), 32);
+    }
+    return static_cast<int32_t>(selected.size());
+}
+
+int32_t sphere_match_descriptors(
+    int32_t count_a,
+    const uint8_t* desc_a_32b,
+    int32_t count_b,
+    const uint8_t* desc_b_32b,
+    float ratio_test,
+    int32_t max_hamming,
+    int32_t* out_idx_a,
+    int32_t* out_idx_b) {
+    if (count_a <= 0 || count_b < 2 || !desc_a_32b || !desc_b_32b || !out_idx_a || !out_idx_b) {
+        return 0;
+    }
+    std::vector<uint64_t> a64(static_cast<size_t>(count_a) * 4);
+    std::vector<uint64_t> b64(static_cast<size_t>(count_b) * 4);
+    std::memcpy(a64.data(), desc_a_32b, static_cast<size_t>(count_a) * 32);
+    std::memcpy(b64.data(), desc_b_32b, static_cast<size_t>(count_b) * 32);
+
+    int32_t outCount = 0;
+    for (int32_t i = 0; i < count_a; ++i) {
+        const uint64_t* da = &a64[static_cast<size_t>(i) * 4];
+        int bestDist = 257, secondDist = 257;
+        int32_t bestJ = -1;
+        for (int32_t j = 0; j < count_b; ++j) {
+            const uint64_t* db = &b64[static_cast<size_t>(j) * 4];
+            int d = popcount64(da[0] ^ db[0]) + popcount64(da[1] ^ db[1]) +
+                    popcount64(da[2] ^ db[2]) + popcount64(da[3] ^ db[3]);
+            if (d < bestDist) {
+                secondDist = bestDist;
+                bestDist = d;
+                bestJ = j;
+            } else if (d < secondDist) {
+                secondDist = d;
+            }
+        }
+        if (bestJ >= 0 && bestDist <= max_hamming &&
+            static_cast<float>(bestDist) < ratio_test * static_cast<float>(secondDist)) {
+            out_idx_a[outCount] = i;
+            out_idx_b[outCount] = bestJ;
+            outCount++;
+        }
+    }
+    return outCount;
+}
+
+int32_t sphere_estimate_seam_flow(
+    const uint8_t* primary_luma,
+    const uint8_t* secondary_luma,
+    const uint8_t* in_band,
+    int32_t width,
+    int32_t height,
+    float max_flow_px,
+    float* out_dx,
+    float* out_dy,
+    float* out_mean_mag) {
+    if (out_mean_mag) *out_mean_mag = 0.0f;
+    if (!primary_luma || !secondary_luma || !in_band || !out_dx || !out_dy || width < 8 || height < 8) {
+        return 0;
+    }
+    const int n = width * height;
+    int bandCount = 0;
+    for (int p = 0; p < n; ++p) if (in_band[p]) bandCount++;
+    if (bandCount < 16) {
+        std::fill(out_dx, out_dx + n, 0.0f);
+        std::fill(out_dy, out_dy + n, 0.0f);
+        return 0;
+    }
+
+    // 3-level Gaussian pyramid (Bouguet 2001, Pyramidal Iterative Lucas-Kanade)
+    constexpr int kLevels = 3;
+    int lw[kLevels] = {width, std::max(4, width / 2), std::max(4, width / 4)};
+    int lh[kLevels] = {height, std::max(4, height / 2), std::max(4, height / 4)};
+    std::vector<float> pri[kLevels], sec[kLevels];
+    pri[0].resize(n);
+    sec[0].resize(n);
+    for (int p = 0; p < n; ++p) {
+        pri[0][p] = static_cast<float>(primary_luma[p]);
+        sec[0][p] = static_cast<float>(secondary_luma[p]);
+    }
+    for (int l = 0; l < kLevels - 1; ++l) {
+        pri[l + 1] = downsampleSpherical(pri[l], lw[l], lh[l], lw[l + 1], lh[l + 1]);
+        sec[l + 1] = downsampleSpherical(sec[l], lw[l], lh[l], lw[l + 1], lh[l + 1]);
+    }
+
+    std::vector<float> dx(n, 0.0f);
+    std::vector<float> dy(n, 0.0f);
+
+    for (int y = 0; y < height; ++y) {
+        int row = y * width;
+        for (int x = 0; x < width; ++x) {
+            int p = row + x;
+            if (!in_band[p]) continue;
+
+            float vx = 0.0f, vy = 0.0f;
+            for (int l = kLevels - 1; l >= 0; --l) {
+                vx *= 2.0f;
+                vy *= 2.0f;
+                int cw = lw[l], ch = lh[l];
+                float scaleX = static_cast<float>(cw) / static_cast<float>(width);
+                float scaleY = static_cast<float>(ch) / static_cast<float>(height);
+                int cx = std::clamp(static_cast<int>(x * scaleX), 0, cw - 1);
+                int cy = std::clamp(static_cast<int>(y * scaleY), 2, ch - 3);
+
+                // Compute 5x5 structure tensor on primary at level l.
+                float gxx = 0.0f, gyy = 0.0f, gxy = 0.0f;
+                float patchPri[25], patchIx[25], patchIy[25];
+                int idx = 0;
+                for (int wy = -2; wy <= 2; ++wy) {
+                    int py = std::clamp(cy + wy, 1, ch - 2);
+                    int pRow = py * cw;
+                    int pUp = (py - 1) * cw;
+                    int pDn = (py + 1) * cw;
+                    for (int wx = -2; wx <= 2; ++wx) {
+                        int px = (cx + wx) % cw;
+                        if (px < 0) px += cw;
+                        int pL = (px == 0) ? (cw - 1) : (px - 1);
+                        int pR = (px == cw - 1) ? 0 : (px + 1);
+                        float ix = 0.5f * (pri[l][pRow + pR] - pri[l][pRow + pL]);
+                        float iy = 0.5f * (pri[l][pDn + px] - pri[l][pUp + px]);
+                        patchPri[idx] = pri[l][pRow + px];
+                        patchIx[idx] = ix;
+                        patchIy[idx] = iy;
+                        gxx += ix * ix;
+                        gyy += iy * iy;
+                        gxy += ix * iy;
+                        idx++;
+                    }
+                }
+                // Regularize slightly to avoid blow-up on aperture-problem edges.
+                gxx += 4.0f;
+                gyy += 4.0f;
+                float det = gxx * gyy - gxy * gxy;
+                if (det < 50.0f) continue;
+                float invDet = 1.0f / det;
+
+                // 4 Gauss-Newton iterations per level.
+                float levelMax = max_flow_px * scaleX + 1.0f;
+                for (int it = 0; it < 4; ++it) {
+                    float bx = 0.0f, by = 0.0f;
+                    int k = 0;
+                    for (int wy = -2; wy <= 2; ++wy) {
+                        float sy = static_cast<float>(cy + wy) + vy;
+                        for (int wx = -2; wx <= 2; ++wx) {
+                            float sx = static_cast<float>(cx + wx) + vx;
+                            float secVal = sampleBilinearWrap(sec[l], cw, ch, sx, sy);
+                            float diff = patchPri[k] - secVal;
+                            bx += patchIx[k] * diff;
+                            by += patchIy[k] * diff;
+                            k++;
+                        }
+                    }
+                    float ddx = (gyy * bx - gxy * by) * invDet;
+                    float ddy = (-gxy * bx + gxx * by) * invDet;
+                    vx = std::clamp(vx + ddx, -levelMax, levelMax);
+                    vy = std::clamp(vy + ddy, -levelMax, levelMax);
+                    if (ddx * ddx + ddy * ddy < 1e-3f) break;
+                }
+            }
+
+            float magSq = vx * vx + vy * vy;
+            float maxSq = max_flow_px * max_flow_px;
+            if (magSq > maxSq) {
+                float sc = max_flow_px / std::sqrt(magSq);
+                vx *= sc;
+                vy *= sc;
+            }
+            dx[p] = vx;
+            dy[p] = vy;
+        }
+    }
+
+    auto smoothDx = smoothFlowField(dx, width, height, 2);
+    auto smoothDy = smoothFlowField(dy, width, height, 2);
+
+    int32_t active = 0;
+    double sumMag = 0.0;
+    for (int p = 0; p < n; ++p) {
+        if (!in_band[p]) {
+            out_dx[p] = 0.0f;
+            out_dy[p] = 0.0f;
+        } else {
+            out_dx[p] = smoothDx[p];
+            out_dy[p] = smoothDy[p];
+            float mag = std::sqrt(smoothDx[p] * smoothDx[p] + smoothDy[p] * smoothDy[p]);
+            if (mag > 0.05f) {
+                active++;
+                sumMag += mag;
+            }
+        }
+    }
+    if (out_mean_mag && active > 0) {
+        *out_mean_mag = static_cast<float>(sumMag / active);
+    }
+    return active;
 }
 
 void sphere_graph_cut_seams(

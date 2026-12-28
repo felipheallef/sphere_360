@@ -4,16 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
-import org.opencv.android.OpenCVLoader
-import org.opencv.android.Utils
-import org.opencv.core.Core
-import org.opencv.core.Mat
-import org.opencv.core.MatOfDMatch
-import org.opencv.core.MatOfKeyPoint
-import org.opencv.features2d.AKAZE
-import org.opencv.features2d.DescriptorMatcher
-import org.opencv.features2d.Feature2D
-import org.opencv.imgproc.Imgproc
 import java.io.File
 import kotlin.math.acos
 import kotlin.math.cos
@@ -82,7 +72,7 @@ internal class SpherePoseRefiner(
         val elapsedMs: Long,
         val status: String,
         val fallbackReason: String?,
-        val strategy: String = "AKAZE_GRID_2PT_RANSAC_JACOBI_LM_HUBER_JOINT_FOCAL_BA",
+        val strategy: String = "CPP17_FAST9_RBRIEF_GRID_2PT_RANSAC_JOINT_FOCAL_BA",
         val focalScale: Double = 1.0,
     )
 
@@ -112,20 +102,18 @@ internal class SpherePoseRefiner(
         )
         if (mode == SpherePoseRefinementMode.DISABLED) return fallback("mode_disabled", "DISABLED")
         if (frames.size < 2) return fallback("fewer_than_two_frames")
-        if (!OpenCVLoader.initLocal()) return fallback("opencv_native_initialization_failed")
+        if (!SphereNativeCore.isAvailable) return fallback("native_core_unavailable")
 
         val candidates = overlapCandidates(frames)
         pairsEvaluated = candidates.size
         if (candidates.isEmpty()) return fallback("no_geometric_overlap_pairs")
-        val akaze = AKAZE.create()
         val features = ArrayList<Features>(frames.size)
         try {
-            frames.forEach { features += extract(it, akaze) }
-            val matcher = DescriptorMatcher.create(DescriptorMatcher.BRUTEFORCE_HAMMING)
+            frames.forEach { features += extract(it) }
             val edges = ArrayList<Edge>()
             val observations = ArrayList<Observation>()
             for ((i, j) in candidates) {
-                val matches = match(features[i], features[j], matcher)
+                val matches = match(features[i], features[j])
                 totalMatches += matches.size
                 if (matches.size < config.minMatches) continue
                 val estimate = estimateRotation(
@@ -191,9 +179,6 @@ internal class SpherePoseRefiner(
             )
         } catch (t: Throwable) {
             return fallback("exception:${t.javaClass.simpleName}:${t.message ?: "unknown"}")
-        } finally {
-            features.forEach { it.release() }
-            akaze.clear()
         }
     }
 
@@ -234,9 +219,7 @@ internal class SpherePoseRefiner(
     data class RelativeConstraint(val from: Int, val to: Int, val rotation: Quaternion, val weight: Int = 1)
     internal data class RayObservation(val from: Int, val to: Int, val fromBearing: Vec, val toBearing: Vec)
 
-    private data class Features(val bearings: List<Vec>, val descriptors: Mat, val meanLuma: Double) {
-        fun release() = descriptors.release()
-    }
+    private data class Features(val bearings: List<Vec>, val descriptors: ByteArray, val count: Int)
     private data class Edge(val from: Int, val to: Int, val rotation: Quaternion, val weight: Int, val matches: Int = weight)
     private data class Estimate(val rotation: Quaternion, val inliers: List<Int>)
     private data class Observation(
@@ -249,72 +232,59 @@ internal class SpherePoseRefiner(
     )
 
     /**
-     * Extração AKAZE em alta resolução (1024 px) com Spatial Grid Bucketing
-     * (8×8 células) para distribuir keypoints uniformemente em toda a foto.
+     * Extração multi-escala FAST-9 + Harris + rBRIEF (Rublee et al., ICCV 2011)
+     * em 1024 px com Spatial Grid Bucketing (8×8 células) via núcleo C++17 puro.
      */
-    private fun extract(frame: InputFrame, detector: Feature2D): Features {
+    private fun extract(frame: InputFrame): Features {
         val bitmap = oriented(frame.path)
         val targetW = max(2, bitmap.width * config.featureLongEdge / max(bitmap.width, bitmap.height))
         val targetH = max(2, bitmap.height * config.featureLongEdge / max(bitmap.width, bitmap.height))
         val small = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
-        val mat = Mat(); val gray = Mat(); val keypoints = MatOfKeyPoint(); val descriptors = Mat()
         try {
-            Utils.bitmapToMat(small, mat)
-            Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGBA2GRAY)
-            detector.detectAndCompute(gray, Mat(), keypoints, descriptors)
-            val allKps = keypoints.toArray()
-            if (allKps.isEmpty() || descriptors.empty()) {
-                return Features(emptyList(), Mat(), Core.mean(gray).`val`[0])
+            val n = targetW * targetH
+            val argb = IntArray(n)
+            small.getPixels(argb, 0, targetW, 0, 0, targetW, targetH)
+            val gray = ByteArray(n)
+            for (i in 0 until n) {
+                val c = argb[i]
+                val r = (c shr 16) and 0xff
+                val g = (c shr 8) and 0xff
+                val b = c and 0xff
+                gray[i] = ((77 * r + 150 * g + 29 * b) shr 8).toByte()
             }
-            // Spatial Grid Bucketing: seleciona os top keypoints por célula.
-            val grid = config.gridBuckets.coerceAtLeast(1)
-            val perCellCap = max(4, config.maxFeatures / (grid * grid))
-            val buckets = Array(grid * grid) { ArrayList<Int>(perCellCap * 2) }
-            for (idx in allKps.indices) {
-                val kp = allKps[idx]
-                val cx = ((kp.pt.x / small.width) * grid).toInt().coerceIn(0, grid - 1)
-                val cy = ((kp.pt.y / small.height) * grid).toInt().coerceIn(0, grid - 1)
-                buckets[cy * grid + cx].add(idx)
-            }
-            val selected = ArrayList<Int>(min(allKps.size, config.maxFeatures))
-            for (cell in buckets) {
-                if (cell.isEmpty()) continue
-                cell.sortByDescending { allKps[it].response }
-                val take = min(cell.size, perCellCap)
-                for (k in 0 until take) selected.add(cell[k])
-            }
-            if (selected.size > config.maxFeatures) {
-                selected.sortByDescending { allKps[it].response }
-                selected.subList(config.maxFeatures, selected.size).clear()
-            }
-            val filteredDesc = Mat(selected.size, descriptors.cols(), descriptors.type())
-            val sx = bitmap.width.toDouble() / small.width
-            val sy = bitmap.height.toDouble() / small.height
-            val bearings = ArrayList<Vec>(selected.size)
-            for ((outRow, srcRow) in selected.withIndex()) {
-                descriptors.row(srcRow).copyTo(filteredDesc.row(outRow))
-                val kp = allKps[srcRow]
-                val u = kp.pt.x * sx
-                val v = kp.pt.y * sy
+            val outXy = FloatArray(config.maxFeatures * 2)
+            val outDesc = ByteArray(config.maxFeatures * 32)
+            val count = SphereNativeCore.nativeExtractFeatures(
+                gray, targetW, targetH, config.maxFeatures, config.gridBuckets, outXy, outDesc
+            )
+            if (count <= 0) return Features(emptyList(), ByteArray(0), 0)
+            val sx = bitmap.width.toDouble() / targetW
+            val sy = bitmap.height.toDouble() / targetH
+            val bearings = ArrayList<Vec>(count)
+            for (i in 0 until count) {
+                val u = outXy[i * 2] * sx
+                val v = outXy[i * 2 + 1] * sy
                 val x = (u - frame.intrinsics.cx) / frame.intrinsics.fx
                 val y = -(v - frame.intrinsics.cy) / frame.intrinsics.fy
-                // Sphere360's renderer uses the rear-camera optical axis -Z:
-                // u=cx+fx*x/-z and v=cy-fy*y/-z.
                 bearings += Vec(x, y, -1.0).normalized()
             }
-            return Features(bearings, filteredDesc, Core.mean(gray).`val`[0])
+            val trimmedDesc = if (count == config.maxFeatures) outDesc else outDesc.copyOf(count * 32)
+            return Features(bearings, trimmedDesc, count)
         } finally {
-            bitmap.recycle(); small.recycle(); mat.release(); gray.release(); keypoints.release(); descriptors.release()
+            bitmap.recycle()
+            small.recycle()
         }
     }
 
-    private fun match(a: Features, b: Features, matcher: DescriptorMatcher): List<Pair<Int, Int>> {
-        if (a.descriptors.empty() || b.descriptors.empty()) return emptyList()
-        val knn = ArrayList<MatOfDMatch>()
-        try {
-            matcher.knnMatch(a.descriptors, b.descriptors, knn, 2)
-            return knn.mapNotNull { m -> m.toArray().takeIf { it.size >= 2 }?.let { if (it[0].distance < config.ratioTest * it[1].distance) it[0].queryIdx to it[0].trainIdx else null } }
-        } finally { knn.forEach { it.release() } }
+    private fun match(a: Features, b: Features): List<Pair<Int, Int>> {
+        if (a.count <= 0 || b.count < 2) return emptyList()
+        val outA = IntArray(a.count)
+        val outB = IntArray(a.count)
+        val matched = SphereNativeCore.nativeMatchDescriptors(
+            a.count, a.descriptors, b.count, b.descriptors, config.ratioTest, 64, outA, outB
+        )
+        if (matched <= 0) return emptyList()
+        return List(matched) { outA[it] to outB[it] }
     }
 
     /** Coverage is measured by projected spherical samples, not center angle. */

@@ -25,6 +25,14 @@ final class SpherePanoramaGenerator {
       return Quaternion(w: w / n, x: x / n, y: y / n, z: z / n)
     }
     var conjugate: Quaternion { Quaternion(w: w, x: -x, y: -y, z: -z) }
+    func multiply(_ o: Quaternion) -> Quaternion {
+      Quaternion(
+        w: w * o.w - x * o.x - y * o.y - z * o.z,
+        x: w * o.x + x * o.w + y * o.z - z * o.y,
+        y: w * o.y - x * o.z + y * o.w + z * o.x,
+        z: w * o.z + x * o.y - y * o.x + z * o.w
+      ).normalized()
+    }
     func rotate(_ v: V3) -> V3 {
       let t = V3(x: 2 * (y * v.z - z * v.y), y: 2 * (z * v.x - x * v.z), z: 2 * (x * v.y - y * v.x))
       return V3(x: v.x + w * t.x + y * t.z - z * t.y, y: v.y + w * t.y + z * t.x - x * t.z, z: v.z + w * t.z + x * t.y - y * t.x)
@@ -32,7 +40,7 @@ final class SpherePanoramaGenerator {
   }
   private struct V3 { var x: Double; var y: Double; var z: Double }
   private struct Intrinsics { var fx: Double; var fy: Double; var cx: Double; var cy: Double }
-  private struct Frame { let url: URL; let width: Int; let height: Int; var q: Quaternion; let k: Intrinsics }
+  private struct Frame { let url: URL; let width: Int; let height: Int; var q: Quaternion; var k: Intrinsics }
   private struct Raster { let width: Int; let height: Int; var rgba: [UInt8] }
   private struct SeamBand { let neighborLabel: [Int]; let neighborWeight: [Float] }
 
@@ -113,20 +121,13 @@ final class SpherePanoramaGenerator {
     guard !frames.isEmpty else { throw failure("Nenhuma fotografia válida com orientação sincronizada.") }
 
     let refinementRequested = requestedRefinement.uppercased() != "DISABLED"
-    let poseReport: [String: Any] = [
-      "requested_mode": requestedRefinement,
-      "executed_mode": "DISABLED",
-      "status": refinementRequested ? "FALLBACK" : "DISABLED",
-      "frames_total": frames.count,
-      "pairs_evaluated": 0, "pairs_accepted": 0, "matches_total": 0, "inliers_total": 0,
-      "processing_time_ms": 0,
-      "fallback_reason": refinementRequested ? "opencv_pose_refiner_not_ported_to_ios" : "mode_disabled",
-      "matching_strategy": "not_available_on_ios",
-    ]
+    progress?("refining_pose", 0.04)
+    let poseReport = refinePosesIfRequested(frames: &frames, requested: refinementRequested, requestedMode: requestedRefinement)
 
     let lowW = frames.count > 20 ? 512 : 1024
     let lowH = frames.count > 20 ? 256 : 512
-    let (labels, gains, vigC1, vigC2, mbR, mbG, mbB, overlaps): ([Int], [Double], Double, Double, [Float], [Float], [Float], [UInt8]) = {
+    let seamRadius = frames.count > 20 ? 3 : 6
+    let (labels, gains, vigC1, vigC2, seamBand, flowDx, flowDy, flowActive, mbR, mbG, mbB, overlaps): ([Int], [Double], Double, Double, SeamBand, [Float], [Float], Int, [Float], [Float], [Float], [UInt8]) = {
       var projections: [Projection] = []
       projections.reserveCapacity(frames.count)
       for (index, frame) in frames.enumerated() {
@@ -143,15 +144,38 @@ final class SpherePanoramaGenerator {
             ))
           }
         }
-        progress?("projecting", 0.05 + 0.30 * Double(index + 1) / Double(frames.count))
+        progress?("projecting", 0.12 + 0.24 * Double(index + 1) / Double(frames.count))
       }
       progress?("optimizing_seams", 0.38)
       let seamLabelsResult = seamLabels(projections, width: lowW, height: lowH)
       let exposureGainsResult = exposureGains(projections)
       let (c1, c2) = estimateRadialVignette(projections, gains: exposureGainsResult)
+      let bandResult = computeSeamBand(labels: seamLabelsResult, lowW: lowW, lowH: lowH, radius: seamRadius)
+
+      // Alinhamento elástico local na faixa de emenda via Lucas-Kanade Piramidal (C++17 core).
+      let n = lowW * lowH
+      var priLuma = [UInt8](repeating: 0, count: n)
+      var secLuma = [UInt8](repeating: 0, count: n)
+      var inBandMask = [UInt8](repeating: 0, count: n)
+      for p in 0..<n {
+        let owner = seamLabelsResult[p]
+        guard owner >= 0, owner < projections.count, projections[owner].valid[p] != 0 else { continue }
+        let pVal = UInt8(min(255, max(0, Int(luma(projections[owner].pixels[p]) * exposureGainsResult[owner]))))
+        priLuma[p] = pVal
+        let neigh = bandResult.neighborLabel[p]
+        if bandResult.neighborWeight[p] > 0 && neigh >= 0 && neigh < projections.count && projections[neigh].valid[p] != 0 {
+          secLuma[p] = UInt8(min(255, max(0, Int(luma(projections[neigh].pixels[p]) * exposureGainsResult[neigh]))))
+          inBandMask[p] = 1
+        } else {
+          secLuma[p] = pVal
+        }
+      }
+      var fDx = [Float](repeating: 0, count: n)
+      var fDy = [Float](repeating: 0, count: n)
+      var fMean: Float = 0
+      let fActive = Int(sphere_estimate_seam_flow(priLuma, secLuma, inBandMask, Int32(lowW), Int32(lowH), 5.0, &fDx, &fDy, &fMean))
 
       // 5-level Spherical Multi-Band Blending via shared C++17 core.
-      let n = lowW * lowH
       var outMbR = [Float](repeating: 0, count: n)
       var outMbG = [Float](repeating: 0, count: n)
       var outMbB = [Float](repeating: 0, count: n)
@@ -189,10 +213,8 @@ final class SpherePanoramaGenerator {
         for projection in projections where projection.valid[p] != 0 { count += 1 }
         overlapMap[p] = UInt8(min(255, count * 64))
       }
-      return (seamLabelsResult, exposureGainsResult, c1, c2, outMbR, outMbG, outMbB, overlapMap)
+      return (seamLabelsResult, exposureGainsResult, c1, c2, bandResult, fDx, fDy, fActive, outMbR, outMbG, outMbB, overlapMap)
     }()
-
-    let seamBand = computeSeamBand(labels: labels, lowW: lowW, lowH: lowH, radius: frames.count > 20 ? 3 : 6)
 
     let width = 4096, height = 2048
     var output = [UInt32](repeating: 0, count: width * height)
@@ -243,7 +265,9 @@ final class SpherePanoramaGenerator {
       progress?("composing", 0.45 + 0.40 * Double(i + 1) / Double(frames.count))
     }
 
-    // Feathering em espaço linear na banda de emenda.
+    // Feathering em espaço linear na banda de emenda com alinhamento elástico (PyrLK).
+    let flowScaleX = Float(width) / Float(lowW)
+    let flowScaleY = Float(height) / Float(lowH)
     for y in 0..<height {
       let lowRow = min(lowH - 1, y * lowH / height) * lowW
       let outRow = y * width
@@ -254,7 +278,14 @@ final class SpherePanoramaGenerator {
         let w = seamBand.neighborWeight[lp]
         if w <= 0 { continue }
         let primary = output[p]
-        let sec = secondary[p]
+        let sec = flowActive > 0
+          ? sampleWarpedSecondary(
+              secondary: secondary, secondaryValid: secondaryValid,
+              width: width, height: height, x: x, y: y,
+              dxHigh: flowDx[lp] * flowScaleX, dyHigh: flowDy[lp] * flowScaleY,
+              fallback: secondary[p]
+            )
+          : secondary[p]
         let diff = Float(colorDistance(primary, sec))
         let gate = min(1.0, max(0.0, (0.22 - diff) / 0.14))
         let effectiveW = w * gate
@@ -291,19 +322,19 @@ final class SpherePanoramaGenerator {
     try encodeGrayPNG(overlaps, width: lowW, height: lowH).write(to: sessionDirectory.appendingPathComponent("overlap_map.png"), options: .atomic)
 
     let coreVer = String(cString: sphere_core_version())
-    let warnings = [
-      "iOS executa o núcleo compartilhado C++17 (\(coreVer)): Graph-Cut, Vinheta Goldman, Multi-Band 5 níveis e Nadir Gnomônico.",
-    ]
+    let warnings: [String] = []
     let elapsed = Int(Date().timeIntervalSince(start) * 1000)
     let report: [String: Any] = [
       "method": "ios_shared_cpp17_core",
       "nativeCoreVersion": coreVer,
       "requestedComposition": requestedStrategy,
-      "executedComposition": "GRAPHCUT_VIGNETTE_MULTIBAND_NADIR_CPP17_4K",
+      "executedComposition": "GRAPHCUT_FLOW_VIGNETTE_MULTIBAND_NADIR_CPP17_4K",
       "photosProcessed": frames.count, "width": width, "height": height,
       "projectedPixelPercent": coverage, "uncoveredPixelPercent": 100.0 - coverage,
       "lowResolution": "\(lowW)x\(lowH)", "exposureGains": gains,
       "vignetteC1": vigC1, "vignetteC2": vigC2,
+      "seamFlowApplied": flowActive > 0,
+      "seamFlowActivePixels": flowActive,
       "microHolesFilled": microHolesFilled,
       "nadirPatchApplied": nadirPatched > 0,
       "nadirPatchDegrees": nadirDeg,
@@ -940,6 +971,196 @@ final class SpherePanoramaGenerator {
       effectiveGain /= vig
     }
     return applyGain(sampleImage(image, u: u, v: v), effectiveGain)
+  }
+
+  private func sampleWarpedSecondary(
+    secondary: [UInt32], secondaryValid: [UInt8],
+    width: Int, height: Int, x: Int, y: Int,
+    dxHigh: Float, dyHigh: Float, fallback: UInt32
+  ) -> UInt32 {
+    if abs(dxHigh) < 0.1 && abs(dyHigh) < 0.1 { return fallback }
+    var sx = Float(x) + dxHigh
+    while sx < 0 { sx += Float(width) }
+    while sx >= Float(width) { sx -= Float(width) }
+    let sy = min(Float(height - 1), max(0, Float(y) + dyHigh))
+    let x0 = Int(sx) % width
+    let x1 = (x0 + 1) % width
+    let y0 = min(height - 1, max(0, Int(sy)))
+    let y1 = min(height - 1, y0 + 1)
+    let fx = sx - Float(Int(sx))
+    let fy = sy - Float(y0)
+    let p00 = y0 * width + x0, p10 = y0 * width + x1
+    let p01 = y1 * width + x0, p11 = y1 * width + x1
+    if secondaryValid[p00] == 0 || secondaryValid[p10] == 0 || secondaryValid[p01] == 0 || secondaryValid[p11] == 0 {
+      return fallback
+    }
+    let c00 = secondary[p00], c10 = secondary[p10], c01 = secondary[p01], c11 = secondary[p11]
+    let w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy
+    let r = UInt32(min(255, max(0, Int(Float((c00 >> 16) & 255) * w00 + Float((c10 >> 16) & 255) * w10 + Float((c01 >> 16) & 255) * w01 + Float((c11 >> 16) & 255) * w11 + 0.5))))
+    let g = UInt32(min(255, max(0, Int(Float((c00 >> 8) & 255) * w00 + Float((c10 >> 8) & 255) * w10 + Float((c01 >> 8) & 255) * w01 + Float((c11 >> 8) & 255) * w11 + 0.5))))
+    let b = UInt32(min(255, max(0, Int(Float(c00 & 255) * w00 + Float(c10 & 255) * w10 + Float(c01 & 255) * w01 + Float(c11 & 255) * w11 + 0.5))))
+    return (r << 16) | (g << 8) | b
+  }
+
+  private func refinePosesIfRequested(
+    frames: inout [Frame],
+    requested: Bool,
+    requestedMode: String
+  ) -> [String: Any] {
+    let t0 = Date()
+    func makeReport(_ status: String, reason: String? = nil, pairsEval: Int = 0, pairsAcc: Int = 0, matches: Int = 0, inliers: Int = 0, focal: Double = 1.0) -> [String: Any] {
+      return [
+        "requested_mode": requestedMode,
+        "executed_mode": status == "SUCCESS" ? requestedMode : "DISABLED",
+        "status": status,
+        "frames_total": frames.count,
+        "pairs_evaluated": pairsEval,
+        "pairs_accepted": pairsAcc,
+        "matches_total": matches,
+        "inliers_total": inliers,
+        "focal_scale": focal,
+        "processing_time_ms": Int(Date().timeIntervalSince(t0) * 1000),
+        "fallback_reason": reason ?? NSNull(),
+        "matching_strategy": "CPP17_FAST9_RBRIEF_GRID_2PT_RANSAC_JOINT_FOCAL_BA",
+      ]
+    }
+    if !requested { return makeReport("DISABLED", reason: "mode_disabled") }
+    if frames.count < 2 { return makeReport("FALLBACK", reason: "fewer_than_two_frames") }
+
+    // Extrai features FAST-9 + Harris + rBRIEF em 1024 px via C++17 core.
+    let maxFeat: Int32 = 1500
+    var bearings: [[V3]] = []
+    var descs: [[UInt8]] = []
+    var counts: [Int32] = []
+    for frame in frames {
+      var fBearings: [V3] = []
+      var fDesc: [UInt8] = []
+      var fCount: Int32 = 0
+      autoreleasepool {
+        guard let source = CGImageSourceCreateWithURL(frame.url as CFURL, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1024,
+              ] as CFDictionary) else { return }
+        let w = cg.width, h = cg.height
+        var gray = [UInt8](repeating: 0, count: w * h)
+        guard let ctx = CGContext(
+          data: &gray, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+          space: CGColorSpaceCreateDeviceGray(),
+          bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var outXy = [Float](repeating: 0, count: Int(maxFeat) * 2)
+        var outDesc = [UInt8](repeating: 0, count: Int(maxFeat) * 32)
+        let cnt = sphere_extract_features(gray, Int32(w), Int32(h), maxFeat, 8, &outXy, &outDesc)
+        if cnt > 0 {
+          let sx = Double(frame.width) / Double(w)
+          let sy = Double(frame.height) / Double(h)
+          fBearings.reserveCapacity(Int(cnt))
+          for k in 0..<Int(cnt) {
+            let u = Double(outXy[k * 2]) * sx
+            let v = Double(outXy[k * 2 + 1]) * sy
+            let x = (u - frame.k.cx) / frame.k.fx
+            let y = -(v - frame.k.cy) / frame.k.fy
+            let n = sqrt(x * x + y * y + 1.0)
+            fBearings.append(V3(x: x / n, y: y / n, z: -1.0 / n))
+          }
+          fDesc = Array(outDesc.prefix(Int(cnt) * 32))
+          fCount = cnt
+        }
+      }
+      bearings.append(fBearings)
+      descs.append(fDesc)
+      counts.append(fCount)
+    }
+
+    // Pares com sobreposição geométrica aproximada (centro óptico < 75°).
+    var candidates: [(Int, Int)] = []
+    let centers = frames.map { $0.q.rotate(V3(x: 0, y: 0, z: -1)) }
+    for i in frames.indices {
+      var neigh: [(Int, Double)] = []
+      for j in (i + 1)..<frames.count {
+        let dot = centers[i].x * centers[j].x + centers[i].y * centers[j].y + centers[i].z * centers[j].z
+        if dot > cos(75.0 * Double.pi / 180.0) { neigh.append((j, dot)) }
+      }
+      neigh.sort { $0.1 > $1.1 }
+      for (j, _) in neigh.prefix(5) { candidates.append((i, j)) }
+    }
+    if candidates.isEmpty { return makeReport("FALLBACK", reason: "no_geometric_overlap_pairs") }
+
+    var obsFrom: [Int32] = []
+    var obsTo: [Int32] = []
+    var obsA: [Double] = []
+    var obsB: [Double] = []
+    var totalMatches = 0, totalInliers = 0, pairsAccepted = 0
+
+    for (i, j) in candidates {
+      let cA = counts[i], cB = counts[j]
+      if cA < 16 || cB < 16 { continue }
+      var idxA = [Int32](repeating: 0, count: Int(cA))
+      var idxB = [Int32](repeating: 0, count: Int(cA))
+      let mCnt = Int(sphere_match_descriptors(cA, descs[i], cB, descs[j], 0.80, 64, &idxA, &idxB))
+      totalMatches += mCnt
+      if mCnt < 16 { continue }
+      var fromXyz = [Double](repeating: 0, count: mCnt * 3)
+      var toXyz = [Double](repeating: 0, count: mCnt * 3)
+      for k in 0..<mCnt {
+        let a = bearings[i][Int(idxA[k])]
+        let b = bearings[j][Int(idxB[k])]
+        fromXyz[k * 3] = a.x; fromXyz[k * 3 + 1] = a.y; fromXyz[k * 3 + 2] = a.z
+        toXyz[k * 3] = b.x; toXyz[k * 3 + 1] = b.y; toXyz[k * 3 + 2] = b.z
+      }
+      var estQ = [Double](repeating: 0, count: 4)
+      var inlierMask = [UInt8](repeating: 0, count: mCnt)
+      let inl = Int(sphere_ransac_2pt_rotation(Int32(mCnt), fromXyz, toXyz, 2.0, 12, Int32(i * 1009 + j), &estQ, &inlierMask))
+      if inl < 12 || Double(inl) <= 5.9 + 0.22 * Double(mCnt) { continue }
+      // Verifica consistência com sensor IMU (<= 18°).
+      let sensRel = frames[j].q.conjugate.multiply(frames[i].q)
+      let dotQ = abs(estQ[0] * sensRel.w + estQ[1] * sensRel.x + estQ[2] * sensRel.y + estQ[3] * sensRel.z)
+      let devDeg = 2.0 * acos(min(1.0, dotQ)) * 180.0 / Double.pi
+      if devDeg > 18.0 { continue }
+      pairsAccepted += 1
+      totalInliers += inl
+      for k in 0..<mCnt where inlierMask[k] != 0 {
+        obsFrom.append(Int32(i))
+        obsTo.append(Int32(j))
+        obsA.append(contentsOf: [fromXyz[k * 3], fromXyz[k * 3 + 1], fromXyz[k * 3 + 2]])
+        obsB.append(contentsOf: [toXyz[k * 3], toXyz[k * 3 + 1], toXyz[k * 3 + 2]])
+      }
+    }
+    if pairsAccepted == 0 || obsFrom.isEmpty {
+      return makeReport("FALLBACK", reason: "no_pair_passed_validation", pairsEval: candidates.count, matches: totalMatches)
+    }
+
+    var origQ = [Double](repeating: 0, count: frames.count * 4)
+    for (idx, f) in frames.enumerated() {
+      origQ[idx * 4] = f.q.w; origQ[idx * 4 + 1] = f.q.x; origQ[idx * 4 + 2] = f.q.y; origQ[idx * 4 + 3] = f.q.z
+    }
+    var outQ = origQ
+    var focalScale: Double = 1.0
+    sphere_bundle_adjust_joint(
+      Int32(frames.count), origQ, origQ,
+      Int32(obsFrom.count), obsFrom, obsTo, obsA, obsB,
+      1, 1, &outQ, &focalScale
+    )
+    // Valida limite máximo de correção por frame (30°).
+    for idx in frames.indices {
+      let cand = Quaternion(w: outQ[idx * 4], x: outQ[idx * 4 + 1], y: outQ[idx * 4 + 2], z: outQ[idx * 4 + 3]).normalized()
+      let dotQ = abs(cand.w * frames[idx].q.w + cand.x * frames[idx].q.x + cand.y * frames[idx].q.y + cand.z * frames[idx].q.z)
+      let corrDeg = 2.0 * acos(min(1.0, dotQ)) * 180.0 / Double.pi
+      if corrDeg > 30.0 {
+        return makeReport("FALLBACK", reason: "rotation_correction_exceeded_limit", pairsEval: candidates.count, pairsAcc: pairsAccepted, matches: totalMatches, inliers: totalInliers)
+      }
+    }
+    for idx in frames.indices {
+      frames[idx].q = Quaternion(w: outQ[idx * 4], x: outQ[idx * 4 + 1], y: outQ[idx * 4 + 2], z: outQ[idx * 4 + 3]).normalized()
+      if abs(focalScale - 1.0) > 1e-4 {
+        frames[idx].k.fx *= focalScale
+        frames[idx].k.fy *= focalScale
+      }
+    }
+    return makeReport("SUCCESS", pairsEval: candidates.count, pairsAcc: pairsAccepted, matches: totalMatches, inliers: totalInliers, focal: focalScale)
   }
 
   private func sampleImage(_ image: Raster, u: Double, v: Double) -> UInt32 {

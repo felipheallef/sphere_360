@@ -101,4 +101,37 @@ internal object SphereNativeCore {
         outQuatsWxyz: DoubleArray,
         outFocalScale: DoubleArray,
     )
+
+    external fun nativeExtractFeatures(
+        gray: ByteArray,
+        width: Int,
+        height: Int,
+        maxFeatures: Int,
+        gridBuckets: Int,
+        outXy: FloatArray,
+        outDesc32b: ByteArray,
+    ): Int
+
+    external fun nativeMatchDescriptors(
+        countA: Int,
+        descA32b: ByteArray,
+        countB: Int,
+        descB32b: ByteArray,
+        ratioTest: Float,
+        maxHamming: Int,
+        outIdxA: IntArray,
+        outIdxB: IntArray,
+    ): Int
+
+    external fun nativeEstimateSeamFlow(
+        primaryLuma: ByteArray,
+        secondaryLuma: ByteArray,
+        inBand: ByteArray,
+        width: Int,
+        height: Int,
+        maxFlowPx: Float,
+        outDx: FloatArray,
+        outDy: FloatArray,
+        outMeanMag: FloatArray,
+    ): Int
 }

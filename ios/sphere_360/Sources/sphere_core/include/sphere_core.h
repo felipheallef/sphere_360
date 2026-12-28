@@ -152,6 +152,56 @@ void sphere_undistort_point(
     double k1, double k2, double k3, double p1, double p2,
     double* out_xu, double* out_yu);
 
+/**
+ * Multi-scale FAST-9 + Harris + rotated BRIEF (rBRIEF, Rublee et al. ICCV 2011)
+ * feature extractor with 8x8 Spatial Grid Bucketing.
+ *
+ * `gray`: grayscale image [width * height].
+ * `out_xy`: [max_features * 2] keypoint pixel coordinates (x, y).
+ * `out_desc_32b`: [max_features * 32] 256-bit binary descriptors.
+ * Returns the number of extracted features (<= max_features).
+ */
+int32_t sphere_extract_features(
+    const uint8_t* gray,
+    int32_t width,
+    int32_t height,
+    int32_t max_features,
+    int32_t grid_buckets,
+    float* out_xy,
+    uint8_t* out_desc_32b);
+
+/**
+ * Brute-force Hamming descriptor matcher with Lowe's ratio test (256-bit POPCNT).
+ * `out_idx_a` and `out_idx_b` must have capacity >= count_a.
+ * Returns the number of accepted matches.
+ */
+int32_t sphere_match_descriptors(
+    int32_t count_a,
+    const uint8_t* desc_a_32b,
+    int32_t count_b,
+    const uint8_t* desc_b_32b,
+    float ratio_test,
+    int32_t max_hamming,
+    int32_t* out_idx_a,
+    int32_t* out_idx_b);
+
+/**
+ * Pyramidal iterative Lucas-Kanade optical flow (Bouguet 2001) restricted to
+ * the seam band (`in_band`), with 360° horizontal wrap, magnitude clamp, and C1
+ * smoothing. Maps secondary(x + dx, y + dy) ≈ primary(x, y).
+ * Returns the number of active flow pixels.
+ */
+int32_t sphere_estimate_seam_flow(
+    const uint8_t* primary_luma,
+    const uint8_t* secondary_luma,
+    const uint8_t* in_band,
+    int32_t width,
+    int32_t height,
+    float max_flow_px,
+    float* out_dx,
+    float* out_dy,
+    float* out_mean_mag);
+
 /** Returns a static version identifier for runtime verification of the C++17 core. */
 const char* sphere_core_version(void);
 
