@@ -99,7 +99,17 @@ class SphereCaptureFinalizer {
 
     final sessionDirectory = await store.sessionDirectory(sessionId);
     final imagePath = '${sessionDirectory.path}/frame_$frameNumber.jpg';
-    final savedImage = await File(picture.path).copy(imagePath);
+    final sourceFile = File(picture.path);
+    final savedImage = await sourceFile.copy(imagePath);
+    if (sourceFile.path != savedImage.path) {
+      try {
+        if (await sourceFile.exists()) {
+          await sourceFile.delete();
+        }
+      } catch (_) {
+        // Falha ao limpar o cache temporário não invalida o frame já copiado.
+      }
+    }
 
     if (frameNumber == 1 && kDebugMode) {
       final dims = _readJpegDimensions(savedImage);
