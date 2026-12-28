@@ -92,7 +92,10 @@ internal class SphereReferencePanoramaGenerator {
             SpherePoseRefiner.InputFrame(
                 path = it.path,
                 quaternion = SpherePoseRefiner.Quaternion(it.quaternion.w, it.quaternion.x, it.quaternion.y, it.quaternion.z),
-                intrinsics = SpherePoseRefiner.Intrinsics(it.k.fx, it.k.fy, it.k.cx, it.k.cy),
+                intrinsics = SpherePoseRefiner.Intrinsics(
+                    it.k.fx, it.k.fy, it.k.cx, it.k.cy,
+                    it.k.k1, it.k.k2, it.k.k3, it.k.p1, it.k.p2,
+                ),
             )
         }
         progress?.invoke("refining_pose", 0.10)
@@ -867,8 +870,9 @@ internal class SphereReferencePanoramaGenerator {
                     val local = q.rotate(cl * lonCos[x], cl * lonSin[x], sl)
                     val depth = -local.z
                     if (depth <= 1e-4) continue
-                    val u = frame.k.cx + frame.k.fx * local.x / depth
-                    val v = frame.k.cy - frame.k.fy * local.y / depth
+                    val (xd, yd) = frame.k.distortNormalized(local.x / depth, -local.y / depth)
+                    val u = frame.k.cx + frame.k.fx * xd
+                    val v = frame.k.cy + frame.k.fy * yd
                     if (u < .5 || v < .5 || u >= bitmapW - 1.5 || v >= bitmapH - 1.5) continue
                     val vig = if (vignette.isNeutral) 1.0 else {
                         val nx = (u - frame.k.cx) / max(frame.k.cx, 1.0)
@@ -981,8 +985,9 @@ internal class SphereReferencePanoramaGenerator {
                         val local = q.rotate(cl * lonCos[x], cl * lonSin[x], sl)
                         val depth = -local.z
                         if (depth <= 1e-4) continue
-                        val u = frame.k.cx + frame.k.fx * local.x / depth
-                        val v = frame.k.cy - frame.k.fy * local.y / depth
+                        val (xd, yd) = frame.k.distortNormalized(local.x / depth, -local.y / depth)
+                        val u = frame.k.cx + frame.k.fx * xd
+                        val v = frame.k.cy + frame.k.fy * yd
                         if (u < .5 || v < .5 || u >= bitmapW - 1.5 || v >= bitmapH - 1.5) continue
                         out[p] = applyGain(sample(bitmapPixels, bitmapW, u, v), gain)
                         covered[p] = true
@@ -1284,8 +1289,24 @@ internal class SphereReferencePanoramaGenerator {
         val k1 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(0, 0.0) else 0.0
         val k2 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(1, 0.0) else 0.0
         val k3 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(2, 0.0) else 0.0
-        val p1 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(3, 0.0) else 0.0
-        val p2 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(4, 0.0) else 0.0
+        var p1 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(3, 0.0) else 0.0
+        var p2 = if (distArr != null && distArr.length() >= 5) distArr.optDouble(4, 0.0) else 0.0
+        // Coeficientes radiais (k1, k2, k3) são invariantes à rotação, mas os
+        // tangenciais (p1, p2) trocam de eixo/sinal quando o sensor é rotacionado 90°/270°.
+        if (rotated) {
+            val oldP1 = p1
+            val oldP2 = p2
+            when (exifOrientation) {
+                ExifInterface.ORIENTATION_ROTATE_270 -> {
+                    p1 = -oldP2
+                    p2 = oldP1
+                }
+                else -> {
+                    p1 = oldP2
+                    p2 = -oldP1
+                }
+            }
+        }
         return K(fx * scaleX, fy * scaleY, cx * scaleX, cy * scaleY, k1, k2, k3, p1, p2)
     }
 

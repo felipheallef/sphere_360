@@ -137,17 +137,8 @@ class SphereSessionStore {
     );
   }
 
-  /// Remove apenas a saída experimental de IA e seu relatório.
-  Future<void> deleteAiEnhancement(String sessionId) async {
-    final directory = await sessionDirectory(sessionId);
-    for (final name in const ['panorama_ai.jpg', 'panorama_ai_report.json']) {
-      final file = File('${directory.path}/$name');
-      if (await file.exists()) await file.delete();
-    }
-  }
-
-  /// Remove os panoramas gerados anteriormente (incluindo IA antiga) antes de
-  /// regerar um novo panorama a partir das mesmas fotos da sessão.
+  /// Remove os panoramas gerados anteriormente antes de regerar um novo
+  /// panorama a partir das mesmas fotos da sessão.
   Future<void> deleteGeneratedPanoramas(String sessionId) async {
     final directory = await sessionDirectory(sessionId);
     const generatedFiles = [

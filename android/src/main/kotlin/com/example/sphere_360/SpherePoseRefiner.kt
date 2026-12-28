@@ -57,7 +57,40 @@ internal class SpherePoseRefiner(
         val sensorRegularization: Double = .01,
     )
 
-    data class Intrinsics(val fx: Double, val fy: Double, val cx: Double, val cy: Double)
+    data class Intrinsics(
+        val fx: Double,
+        val fy: Double,
+        val cx: Double,
+        val cy: Double,
+        val k1: Double = 0.0,
+        val k2: Double = 0.0,
+        val k3: Double = 0.0,
+        val p1: Double = 0.0,
+        val p2: Double = 0.0,
+    ) {
+        val hasDistortion: Boolean
+            get() = kotlin.math.abs(k1) > 1e-6 || kotlin.math.abs(k2) > 1e-6 ||
+                kotlin.math.abs(k3) > 1e-6 || kotlin.math.abs(p1) > 1e-6 || kotlin.math.abs(p2) > 1e-6
+
+        /** Undistortion inversa Brown-Conrady (xd, yd) -> (xu, yu). */
+        fun undistortNormalized(xd: Double, yd: Double): Pair<Double, Double> {
+            if (!hasDistortion) return xd to yd
+            var x = xd
+            var y = yd
+            repeat(6) {
+                val r2 = x * x + y * y
+                val r4 = r2 * r2
+                val r6 = r4 * r2
+                val rad = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+                if (kotlin.math.abs(rad) < 1e-6) return@repeat
+                val dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+                val dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+                x = (xd - dx) / rad
+                y = (yd - dy) / rad
+            }
+            return x to y
+        }
+    }
     data class InputFrame(val path: File, val quaternion: Quaternion, val intrinsics: Intrinsics)
     data class FrameReport(val index: Int, val correctionDegrees: Double, val matches: Int, val inliers: Int, val accepted: Boolean)
     data class Result(
@@ -264,9 +297,10 @@ internal class SpherePoseRefiner(
             for (i in 0 until count) {
                 val u = outXy[i * 2] * sx
                 val v = outXy[i * 2 + 1] * sy
-                val x = (u - frame.intrinsics.cx) / frame.intrinsics.fx
-                val y = -(v - frame.intrinsics.cy) / frame.intrinsics.fy
-                bearings += Vec(x, y, -1.0).normalized()
+                val xd = (u - frame.intrinsics.cx) / frame.intrinsics.fx
+                val yd = (v - frame.intrinsics.cy) / frame.intrinsics.fy
+                val (xu, yu) = frame.intrinsics.undistortNormalized(xd, yd)
+                bearings += Vec(xu, -yu, -1.0).normalized()
             }
             val trimmedDesc = if (count == config.maxFeatures) outDesc else outDesc.copyOf(count * 32)
             return Features(bearings, trimmedDesc, count)

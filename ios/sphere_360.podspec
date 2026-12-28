@@ -16,7 +16,7 @@ A new Flutter plugin project.
   s.source_files = 'sphere_360/Sources/sphere_360/**/*', 'sphere_360/Sources/sphere_core/**/*'
   s.public_header_files = 'sphere_360/Sources/sphere_core/include/sphere_core.h'
   s.dependency 'Flutter'
-  s.frameworks = 'AVFoundation', 'CoreMedia', 'CoreMotion', 'ImageIO', 'UIKit', 'Vision'
+  s.frameworks = 'AVFoundation', 'CoreMedia', 'CoreMotion', 'ImageIO', 'UIKit'
   s.libraries = 'c++'
   s.platform = :ios, '15.0'
 

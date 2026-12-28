@@ -80,13 +80,17 @@ class _SpherePanoramaViewerState extends State<SpherePanoramaViewer> {
       _imageStream!.removeListener(_imageListener!);
     }
     _imageStream = newStream;
-    _imageListener = ImageStreamListener((ImageInfo info, bool _) {
+    _imageListener = ImageStreamListener((ImageInfo info, bool synchronousCall) {
       if (!mounted) {
         info.dispose();
         return;
       }
       final previous = _imageInfo;
-      setState(() => _imageInfo = info);
+      if (synchronousCall) {
+        _imageInfo = info;
+      } else {
+        setState(() => _imageInfo = info);
+      }
       previous?.dispose();
     });
     _imageStream!.addListener(_imageListener!);
