@@ -38,8 +38,10 @@ internal class SphereReferencePanoramaGenerator {
         sessionDirectory: File,
         requested: String,
         refinementMode: SpherePoseRefinementMode = SpherePoseRefinementMode.VISUAL_REFINEMENT,
+        progress: ((String, Double) -> Unit)? = null,
     ): Map<String, Any> {
         require(sessionDirectory.isDirectory) { "Diretório da sessão não encontrado." }
+        progress?.invoke("reading_frames", 0.02)
         val manifest = JSONObject(File(sessionDirectory, "session.json").readText())
         val fovH = manifest.getDouble("horizontalFov")
         val fovV = manifest.getDouble("verticalFov")
@@ -68,6 +70,7 @@ internal class SphereReferencePanoramaGenerator {
                 intrinsics = SpherePoseRefiner.Intrinsics(it.k.fx, it.k.fy, it.k.cx, it.k.cy),
             )
         }
+        progress?.invoke("refining_pose", 0.10)
         val poseResult = SpherePoseRefiner().refine(poseInputs, refinementMode)
         if (poseResult.status == "SUCCESS") {
             val fScale = poseResult.focalScale
@@ -84,6 +87,7 @@ internal class SphereReferencePanoramaGenerator {
         val lowW = if (useCompactLow) 512 else 1024
         val lowH = if (useCompactLow) 256 else 512
         val seamRadius = if (useCompactLow) 3 else 6
+        progress?.invoke("optimizing_seams", 0.35)
         val lowStage = computeSeamLabelsGainsAndMultiBand(frames, lowW, lowH, seamRadius)
         val labels = lowStage.labels
         val gains = lowStage.gains
@@ -92,6 +96,7 @@ internal class SphereReferencePanoramaGenerator {
         val seamFlow = lowStage.seamFlow
         val width = 4096
         val height = 2048
+        progress?.invoke("composing_4k", 0.62)
         val feathered = composeHigh(
             frames,
             labels,
@@ -118,16 +123,19 @@ internal class SphereReferencePanoramaGenerator {
             height = height,
         )
 
+        progress?.invoke("encoding", 0.90)
         val finalFile = File(sessionDirectory, "panorama.jpg")
         val finalBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         finalBitmap.setPixels(feathered.pixels, 0, width, 0, 0, width, height)
         finalFile.outputStream().use { finalBitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
         finalBitmap.recycle()
         writeGpano(finalFile, width, height)
+        progress?.invoke("done", 1.0)
 
         val coverage = feathered.covered.count { it }.toDouble() / (width * height) * 100.0
         val report = JSONObject()
             .put("method", "codigo_algoritmo_sphere360_reference")
+            .put("nativeCoreVersion", SphereNativeCore.version)
             .put("requestedComposition", requested)
             .put("executedComposition", "GRAPHCUT_FLOW_VIGNETTE_MULTIBAND_RGB_LINEAR_4K")
             .put("algorithmSource", "codigo_algoritmo_sphere360/pipeline_panorama_360_kotlin_referencia.py")

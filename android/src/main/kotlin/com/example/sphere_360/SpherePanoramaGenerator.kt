@@ -16,6 +16,7 @@ internal class SpherePanoramaGenerator {
         strategyId: String?,
         poseRefinementId: String?,
         result: MethodChannel.Result,
+        progress: ((String, Double) -> Unit)? = null,
     ) {
         executor.execute {
             val sessionDirectory = File(sessionDirectoryPath)
@@ -35,6 +36,9 @@ internal class SpherePanoramaGenerator {
                     sessionDirectory = sessionDirectory,
                     requested = strategyId ?: "MULTIBAND_4K",
                     refinementMode = SpherePoseRefinementMode.parse(poseRefinementId),
+                    progress = if (progress != null) {
+                        { stage, fraction -> mainHandler.post { progress(stage, fraction) } }
+                    } else null,
                 )
                 backups.forEach { (_, backup) -> backup.delete() }
                 mainHandler.post { result.success(generated) }

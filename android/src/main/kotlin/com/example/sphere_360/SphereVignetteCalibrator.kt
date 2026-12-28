@@ -46,6 +46,15 @@ internal object SphereVignetteCalibrator {
         iterations: Int = 8,
     ): VignetteModel {
         if (samples.size < 64) return VignetteModel.IDENTITY
+        if (SphereNativeCore.isAvailable) {
+            val n = samples.size
+            val lr = DoubleArray(n) { samples[it].logRatioCorrected }
+            val r1 = DoubleArray(n) { samples[it].r2First }
+            val r2 = DoubleArray(n) { samples[it].r2Second }
+            val out = DoubleArray(2)
+            val ok = SphereNativeCore.nativeEstimateVignette(n, lr, r1, r2, out)
+            return if (ok) VignetteModel(out[0], out[1]) else VignetteModel.IDENTITY
+        }
         var c1 = 0.0
         var c2 = 0.0
         repeat(iterations) {

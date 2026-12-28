@@ -30,6 +30,28 @@ internal object SphereGraphCutSeamFinder {
         if (projected.size <= 1 || count == 0) return initialLabels.copyOf()
         val labels = initialLabels.copyOf()
 
+        if (SphereNativeCore.isAvailable) {
+            val nf = projected.size
+            val flatPixels = IntArray(nf * count)
+            val flatValid = ByteArray(nf * count)
+            val flatScore = FloatArray(nf * count)
+            val flatGrad = FloatArray(nf * count)
+            for (f in 0 until nf) {
+                val off = f * count
+                val proj = projected[f]
+                System.arraycopy(proj.pixels, 0, flatPixels, off, count)
+                System.arraycopy(proj.score, 0, flatScore, off, count)
+                System.arraycopy(gradients[f], 0, flatGrad, off, count)
+                for (p in 0 until count) {
+                    if (proj.valid[p]) flatValid[off + p] = 1
+                }
+            }
+            SphereNativeCore.nativeGraphCutSeams(
+                nf, width, height, flatPixels, flatValid, flatScore, flatGrad, labels, cycles
+            )
+            return labels
+        }
+
         // Executa ciclos de α-expansion (cada iteração testa expandir o rótulo
         // `alpha` contra o rótulo atual em todos os pixels cobertos por `alpha`).
         repeat(cycles) {

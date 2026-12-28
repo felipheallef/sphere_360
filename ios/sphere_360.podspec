@@ -13,13 +13,20 @@ A new Flutter plugin project.
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'Your Company' => 'email@example.com' }
   s.source           = { :path => '.' }
-  s.source_files = 'sphere_360/Sources/sphere_360/**/*'
+  s.source_files = 'sphere_360/Sources/sphere_360/**/*', 'sphere_360/Sources/sphere_core/**/*'
+  s.public_header_files = 'sphere_360/Sources/sphere_core/include/sphere_core.h'
   s.dependency 'Flutter'
-  s.frameworks = 'AVFoundation', 'CoreMedia', 'CoreMotion', 'ImageIO', 'UIKit'
+  s.frameworks = 'AVFoundation', 'CoreMedia', 'CoreMotion', 'ImageIO', 'UIKit', 'Vision'
+  s.libraries = 'c++'
   s.platform = :ios, '15.0'
 
   # Flutter.framework does not contain a i386 slice.
-  s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES', 'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'i386' }
+  s.pod_target_xcconfig = {
+    'DEFINES_MODULE' => 'YES',
+    'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'i386',
+    'CLANG_CXX_LANGUAGE_STANDARD' => 'c++17',
+    'CLANG_CXX_LIBRARY' => 'libc++'
+  }
   s.swift_version = '5.0'
 
   # If your plugin requires a privacy manifest, for example if it uses any

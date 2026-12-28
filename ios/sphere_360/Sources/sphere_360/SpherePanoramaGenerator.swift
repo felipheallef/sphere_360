@@ -2,16 +2,20 @@ import Foundation
 import UIKit
 import ImageIO
 import UniformTypeIdentifiers
+#if canImport(sphere_core)
+import sphere_core
+#endif
 
-/// Offline port of the Android SphereReferencePanoramaGenerator pipeline:
-/// 4K equirectangular output, global pairwise exposure gains, coarse-to-fine
-/// parallax-aware seam finder (Dijkstra + symmetric COLOR_GRAD), and
-/// color-gated overlap seam feathering.
+/// Offline port of the Android SphereReferencePanoramaGenerator pipeline backed
+/// by the shared C++17 core (`sphere_core`): Graph-Cut α-expansion seams,
+/// Goldman IRLS radial vignette, 5-level spherical Multi-Band Laplacian blending,
+/// micro-hole fill, and gnomonic harmonic nadir reconstruction.
 final class SpherePanoramaGenerator {
   struct Projection {
     var pixels: [UInt32]
     var valid: [UInt8]
     var score: [Float]
+    var rSquared: [Float] = []
   }
 
   private struct Quaternion {
@@ -122,7 +126,7 @@ final class SpherePanoramaGenerator {
 
     let lowW = frames.count > 20 ? 512 : 1024
     let lowH = frames.count > 20 ? 256 : 512
-    let (labels, gains, overlaps): ([Int], [Double], [UInt8]) = {
+    let (labels, gains, vigC1, vigC2, mbR, mbG, mbB, overlaps): ([Int], [Double], Double, Double, [Float], [Float], [Float], [UInt8]) = {
       var projections: [Projection] = []
       projections.reserveCapacity(frames.count)
       for (index, frame) in frames.enumerated() {
@@ -131,7 +135,12 @@ final class SpherePanoramaGenerator {
             projections.append(project(frame, image: raster, width: lowW, height: lowH))
           } else {
             let n = lowW * lowH
-            projections.append(Projection(pixels: [UInt32](repeating: 0, count: n), valid: [UInt8](repeating: 0, count: n), score: [Float](repeating: -1, count: n)))
+            projections.append(Projection(
+              pixels: [UInt32](repeating: 0, count: n),
+              valid: [UInt8](repeating: 0, count: n),
+              score: [Float](repeating: -1, count: n),
+              rSquared: [Float](repeating: 0, count: n)
+            ))
           }
         }
         progress?("projecting", 0.05 + 0.30 * Double(index + 1) / Double(frames.count))
@@ -139,13 +148,48 @@ final class SpherePanoramaGenerator {
       progress?("optimizing_seams", 0.38)
       let seamLabelsResult = seamLabels(projections, width: lowW, height: lowH)
       let exposureGainsResult = exposureGains(projections)
-      var overlapMap = [UInt8](repeating: 0, count: lowW * lowH)
+      let (c1, c2) = estimateRadialVignette(projections, gains: exposureGainsResult)
+
+      // 5-level Spherical Multi-Band Blending via shared C++17 core.
+      let n = lowW * lowH
+      var outMbR = [Float](repeating: 0, count: n)
+      var outMbG = [Float](repeating: 0, count: n)
+      var outMbB = [Float](repeating: 0, count: n)
+      if let mbHandle = sphere_mb_create(Int32(lowW), Int32(lowH), 5) {
+        var linR = [Float](repeating: 0, count: n)
+        var linG = [Float](repeating: 0, count: n)
+        var linB = [Float](repeating: 0, count: n)
+        var seamW = [Float](repeating: 0, count: n)
+        let vigNeutral = abs(c1) < 1e-3 && abs(c2) < 1e-3
+        for i in projections.indices {
+          let proj = projections[i]
+          let g = Float(exposureGainsResult[i])
+          for p in 0..<n {
+            if proj.valid[p] != 0 {
+              let c = proj.pixels[p]
+              let r2 = Double(proj.rSquared[p])
+              let vig: Float = vigNeutral ? 1.0 : Float(1.0 / min(1.12, max(0.68, 1.0 + c1 * r2 + c2 * r2 * r2)))
+              linR[p] = min(1.0, max(0.0, Self.srgbToLinear[Int((c >> 16) & 255)] * g * vig))
+              linG[p] = min(1.0, max(0.0, Self.srgbToLinear[Int((c >> 8) & 255)] * g * vig))
+              linB[p] = min(1.0, max(0.0, Self.srgbToLinear[Int(c & 255)] * g * vig))
+              seamW[p] = (seamLabelsResult[p] == i) ? 1.0 : 0.0
+            } else {
+              linR[p] = 0; linG[p] = 0; linB[p] = 0; seamW[p] = 0
+            }
+          }
+          sphere_mb_feed(mbHandle, linR, linG, linB, proj.valid, seamW)
+        }
+        sphere_mb_blend(mbHandle, &outMbR, &outMbG, &outMbB)
+        sphere_mb_destroy(mbHandle)
+      }
+
+      var overlapMap = [UInt8](repeating: 0, count: n)
       for p in seamLabelsResult.indices {
         var count = 0
         for projection in projections where projection.valid[p] != 0 { count += 1 }
         overlapMap[p] = UInt8(min(255, count * 64))
       }
-      return (seamLabelsResult, exposureGainsResult, overlapMap)
+      return (seamLabelsResult, exposureGainsResult, c1, c2, outMbR, outMbG, outMbB, overlapMap)
     }()
 
     let seamBand = computeSeamBand(labels: labels, lowW: lowW, lowH: lowH, radius: frames.count > 20 ? 3 : 6)
@@ -220,6 +264,20 @@ final class SpherePanoramaGenerator {
       }
     }
 
+    // Recombinação Multi-Band de baixa frequência em espaço linear (multiplicativa regularizada).
+    applyMultiBandLowFrequencyCorrection(
+      pixels: &output, covered: covered,
+      width: width, height: height, lowW: lowW, lowH: lowH,
+      mbR: mbR, mbG: mbG, mbB: mbB
+    )
+
+    // Preenchimento de micro-buracos e reconstrução gnomônica harmônica do nadir via C++17 core.
+    var covMask01 = covered.map { $0 != 0 ? UInt8(1) : UInt8(0) }
+    let microHolesFilled = Int(sphere_fill_micro_holes(&output, &covMask01, Int32(width), Int32(height)))
+    var nadirDeg: Double = 0.0
+    let nadirPatched = Int(sphere_patch_nadir(&output, &covMask01, Int32(width), Int32(height), &nadirDeg))
+    for p in covered.indices where covMask01[p] != 0 { covered[p] = 255 }
+
     progress?("exporting", 0.91)
     let jpg = try encodeJPEG(output, width: width, height: height, quality: 0.95)
     let finalURL = sessionDirectory.appendingPathComponent("panorama.jpg")
@@ -228,18 +286,23 @@ final class SpherePanoramaGenerator {
     try encodeGrayPNG(overlaps, width: lowW, height: lowH).write(to: sessionDirectory.appendingPathComponent("overlap_map.png"), options: .atomic)
 
     let coverage = Double(covered.reduce(0) { $0 + ($1 == 0 ? 0 : 1) }) / Double(covered.count) * 100.0
+    let coreVer = String(cString: sphere_core_version())
     let warnings = [
-      "iOS port reproduz a composição 4K com seam finder e feathering do Android. ORB/RANSAC pose refinement está indisponível no iOS.",
-      "Correção de distorção radial não é aplicada; a captura persiste apenas o modo de correção efetivo.",
+      "iOS executa o núcleo compartilhado C++17 (\(coreVer)): Graph-Cut, Vinheta Goldman, Multi-Band 5 níveis e Nadir Gnomônico.",
     ]
     let elapsed = Int(Date().timeIntervalSince(start) * 1000)
     let report: [String: Any] = [
-      "method": "ios_reference_pipeline_port",
+      "method": "ios_shared_cpp17_core",
+      "nativeCoreVersion": coreVer,
       "requestedComposition": requestedStrategy,
-      "executedComposition": "COARSE_TO_FINE_COLOR_GRAD_SEAM_FINDER_PLUS_COLOR_GATED_FEATHER_4K",
+      "executedComposition": "GRAPHCUT_VIGNETTE_MULTIBAND_NADIR_CPP17_4K",
       "photosProcessed": frames.count, "width": width, "height": height,
       "projectedPixelPercent": coverage, "uncoveredPixelPercent": 100.0 - coverage,
       "lowResolution": "\(lowW)x\(lowH)", "exposureGains": gains,
+      "vignetteC1": vigC1, "vignetteC2": vigC2,
+      "microHolesFilled": microHolesFilled,
+      "nadirPatchApplied": nadirPatched > 0,
+      "nadirPatchDegrees": nadirDeg,
       "gpano": true, "offline": true, "processingTimeMs": elapsed,
       "pose_refinement": poseReport,
       "warnings": warnings,
@@ -430,7 +493,34 @@ final class SpherePanoramaGenerator {
     let coarseH = max(8, height / 4)
     let coarseProjections = projections.map { downsampleProjection($0, width: width, height: height, targetW: coarseW, targetH: coarseH) }
     var coarseLabels = computeCoarseSeamLabels(coarseProjections, width: coarseW, height: coarseH)
-    refineSeamLabels(coarseProjections, labels: &coarseLabels, width: coarseW, height: coarseH, iterations: 4)
+
+    // Otimização global Graph-Cut α-expansion com wrap 360° via núcleo C++17.
+    let nf = coarseProjections.count
+    let cCount = coarseW * coarseH
+    if nf >= 2 && cCount > 0 {
+      var flatPixels = [UInt32](repeating: 0, count: nf * cCount)
+      var flatValid = [UInt8](repeating: 0, count: nf * cCount)
+      var flatScore = [Float](repeating: -1, count: nf * cCount)
+      var flatGrad = [Float](repeating: 0, count: nf * cCount)
+      for f in 0..<nf {
+        let off = f * cCount
+        let proj = coarseProjections[f]
+        let grad = computeGradientMap(proj, width: coarseW, height: coarseH)
+        for p in 0..<cCount {
+          flatPixels[off + p] = proj.pixels[p]
+          flatValid[off + p] = proj.valid[p] != 0 ? 1 : 0
+          flatScore[off + p] = proj.score[p]
+          flatGrad[off + p] = grad[p]
+        }
+      }
+      var labels32 = coarseLabels.map { Int32($0) }
+      sphere_graph_cut_seams(
+        Int32(nf), Int32(coarseW), Int32(coarseH),
+        flatPixels, flatValid, flatScore, flatGrad,
+        &labels32, 2
+      )
+      coarseLabels = labels32.map { Int($0) }
+    }
 
     var labels = [Int](repeating: -1, count: width * height)
     for y in 0..<height {
@@ -707,6 +797,7 @@ final class SpherePanoramaGenerator {
     var pixels = [UInt32](repeating: 0, count: n)
     var valid = [UInt8](repeating: 0, count: n)
     var score = [Float](repeating: -1, count: n)
+    var rSquared = [Float](repeating: 0, count: n)
     let q = frame.q.conjugate
     let lonCos = (0..<width).map { cos(Double.pi - 2.0 * Double.pi * (Double($0) + 0.5) / Double(width)) }
     let lonSin = (0..<width).map { sin(Double.pi - 2.0 * Double.pi * (Double($0) + 0.5) / Double(width)) }
@@ -727,9 +818,102 @@ final class SpherePanoramaGenerator {
         let nx = abs((u - frame.k.cx) / max(frame.k.cx, 1.0))
         let ny = abs((v - frame.k.cy) / max(frame.k.cy, 1.0))
         score[p] = Float(sqrt(max(1.0 - nx, 0.0) * max(1.0 - ny, 0.0)))
+        rSquared[p] = Float(min(1.0, max(0.0, (nx * nx + ny * ny) * 0.5)))
       }
     }
-    return Projection(pixels: pixels, valid: valid, score: score)
+    return Projection(pixels: pixels, valid: valid, score: score, rSquared: rSquared)
+  }
+
+  private func estimateRadialVignette(_ projections: [Projection], gains: [Double]) -> (Double, Double) {
+    var logRatios: [Double] = []
+    var r2First: [Double] = []
+    var r2Second: [Double] = []
+    for i in projections.indices {
+      let first = projections[i]
+      let g1 = gains[i]
+      for j in (i + 1)..<projections.count {
+        let second = projections[j]
+        let g2 = gains[j]
+        var p = 0
+        while p < first.pixels.count {
+          if first.valid[p] != 0 && second.valid[p] != 0 {
+            let r2a = Double(first.rSquared[p])
+            let r2b = Double(second.rSquared[p])
+            if abs(r2a - r2b) >= 0.08 {
+              let la = luma(first.pixels[p])
+              let lb = luma(second.pixels[p])
+              if la >= 30.0 && la <= 220.0 && lb >= 30.0 && lb <= 220.0 {
+                let aLin = max(1e-4, Double(Self.srgbToLinear[Int((first.pixels[p] >> 8) & 255)]) * g1)
+                let bLin = max(1e-4, Double(Self.srgbToLinear[Int((second.pixels[p] >> 8) & 255)]) * g2)
+                logRatios.append(log(aLin / bLin))
+                r2First.append(r2a)
+                r2Second.append(r2b)
+              }
+            }
+          }
+          p += 13
+        }
+      }
+    }
+    var c1 = 0.0, c2 = 0.0
+    let ok = sphere_estimate_vignette(Int32(logRatios.count), logRatios, r2First, r2Second, &c1, &c2)
+    return ok != 0 ? (c1, c2) : (0.0, 0.0)
+  }
+
+  private func applyMultiBandLowFrequencyCorrection(
+    pixels: inout [UInt32],
+    covered: [UInt8],
+    width: Int,
+    height: Int,
+    lowW: Int,
+    lowH: Int,
+    mbR: [Float],
+    mbG: [Float],
+    mbB: [Float]
+  ) {
+    let lowCount = lowW * lowH
+    var sumR = [Float](repeating: 0, count: lowCount)
+    var sumG = [Float](repeating: 0, count: lowCount)
+    var sumB = [Float](repeating: 0, count: lowCount)
+    var cnt = [Int](repeating: 0, count: lowCount)
+    for y in 0..<height {
+      let lowRow = min(lowH - 1, y * lowH / height) * lowW
+      let outRow = y * width
+      for x in 0..<width {
+        let p = outRow + x
+        if covered[p] == 0 { continue }
+        let lp = lowRow + min(lowW - 1, x * lowW / width)
+        let c = pixels[p]
+        sumR[lp] += Self.srgbToLinear[Int((c >> 16) & 255)]
+        sumG[lp] += Self.srgbToLinear[Int((c >> 8) & 255)]
+        sumB[lp] += Self.srgbToLinear[Int(c & 255)]
+        cnt[lp] += 1
+      }
+    }
+    let eps: Float = 0.02
+    var ratioR = [Float](repeating: 1, count: lowCount)
+    var ratioG = [Float](repeating: 1, count: lowCount)
+    var ratioB = [Float](repeating: 1, count: lowCount)
+    for lp in 0..<lowCount where cnt[lp] > 0 {
+      let inv = 1.0 / Float(cnt[lp])
+      ratioR[lp] = min(1.33, max(0.75, (mbR[lp] + eps) / (sumR[lp] * inv + eps)))
+      ratioG[lp] = min(1.33, max(0.75, (mbG[lp] + eps) / (sumG[lp] * inv + eps)))
+      ratioB[lp] = min(1.33, max(0.75, (mbB[lp] + eps) / (sumB[lp] * inv + eps)))
+    }
+    for y in 0..<height {
+      let lowRow = min(lowH - 1, y * lowH / height) * lowW
+      let outRow = y * width
+      for x in 0..<width {
+        let p = outRow + x
+        if covered[p] == 0 { continue }
+        let lp = lowRow + min(lowW - 1, x * lowW / width)
+        let c = pixels[p]
+        let r = Self.srgbToLinear[Int((c >> 16) & 255)] * ratioR[lp]
+        let g = Self.srgbToLinear[Int((c >> 8) & 255)] * ratioG[lp]
+        let b = Self.srgbToLinear[Int(c & 255)] * ratioB[lp]
+        pixels[p] = (Self.linearToSrgbByte(r) << 16) | (Self.linearToSrgbByte(g) << 8) | Self.linearToSrgbByte(b)
+      }
+    }
   }
 
   private func sampleRay(_ frame: Frame, image: Raster, qConj: Quaternion, vx: Double, vy: Double, vz: Double, gain: Double) -> UInt32? {

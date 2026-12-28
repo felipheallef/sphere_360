@@ -350,6 +350,24 @@ internal class SpherePoseRefiner(
      */
     private fun estimateRotation(from: List<Vec>, to: List<Vec>, seed: Int): Estimate? {
         if (from.size != to.size || from.size < 2) return null
+        if (SphereNativeCore.isAvailable) {
+            val n = from.size
+            val fArr = DoubleArray(n * 3)
+            val tArr = DoubleArray(n * 3)
+            for (i in 0 until n) {
+                fArr[i * 3] = from[i].x; fArr[i * 3 + 1] = from[i].y; fArr[i * 3 + 2] = from[i].z
+                tArr[i * 3] = to[i].x; tArr[i * 3 + 1] = to[i].y; tArr[i * 3 + 2] = to[i].z
+            }
+            val outQ = DoubleArray(4)
+            val mask = ByteArray(n)
+            val count = SphereNativeCore.nativeRansac2PtRotation(
+                n, fArr, tArr, config.ransacThresholdDegrees, config.minInliers, seed, outQ, mask
+            )
+            if (count < config.minInliers) return null
+            val inliers = ArrayList<Int>(count)
+            for (i in 0 until n) if (mask[i] != 0.toByte()) inliers.add(i)
+            return Estimate(Quaternion(outQ[0], outQ[1], outQ[2], outQ[3]).normalized(), inliers)
+        }
         val threshRad = Math.toRadians(config.ransacThresholdDegrees)
         val random = java.util.Random(seed.toLong())
         var best: Quaternion? = null
@@ -571,6 +589,37 @@ internal class SpherePoseRefiner(
     ): Pair<List<Quaternion>, Double> {
         val n = original.size
         if (n < 2 || observations.isEmpty()) return initial.map { it.normalized() } to 1.0
+        if (SphereNativeCore.isAvailable) {
+            val origArr = DoubleArray(n * 4)
+            val initArr = DoubleArray(n * 4)
+            for (i in 0 until n) {
+                val o = original[i].normalized()
+                val p = initial[i].normalized()
+                origArr[i * 4] = o.w; origArr[i * 4 + 1] = o.x; origArr[i * 4 + 2] = o.y; origArr[i * 4 + 3] = o.z
+                initArr[i * 4] = p.w; initArr[i * 4 + 1] = p.x; initArr[i * 4 + 2] = p.y; initArr[i * 4 + 3] = p.z
+            }
+            val m = observations.size
+            val fromIdx = IntArray(m) { observations[it].from }
+            val toIdx = IntArray(m) { observations[it].to }
+            val aArr = DoubleArray(m * 3)
+            val bArr = DoubleArray(m * 3)
+            for (k in 0 until m) {
+                val a = observations[k].fromBearing
+                val b = observations[k].toBearing
+                aArr[k * 3] = a.x; aArr[k * 3 + 1] = a.y; aArr[k * 3 + 2] = a.z
+                bArr[k * 3] = b.x; bArr[k * 3 + 1] = b.y; bArr[k * 3 + 2] = b.z
+            }
+            val outQ = DoubleArray(n * 4)
+            val outF = DoubleArray(1)
+            SphereNativeCore.nativeBundleAdjustJoint(
+                n, origArr, initArr, m, fromIdx, toIdx, aArr, bArr,
+                optimizeFocal, false, outQ, outF
+            )
+            val poses = List(n) { i ->
+                Quaternion(outQ[i * 4], outQ[i * 4 + 1], outQ[i * 4 + 2], outQ[i * 4 + 3]).normalized()
+            }
+            return poses to outF[0]
+        }
 
         val parent = IntArray(n) { it }
         fun find(x: Int): Int {

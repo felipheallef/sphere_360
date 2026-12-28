@@ -20,6 +20,9 @@ internal class SphereMultiBandBlender(
     levels: Int = 4,
 ) {
     private val numLevels: Int = levels.coerceIn(2, 5)
+    private var nativeHandle: Long = if (SphereNativeCore.isAvailable) {
+        SphereNativeCore.nativeMbCreate(width, height, numLevels)
+    } else 0L
     private val widths = IntArray(numLevels)
     private val heights = IntArray(numLevels)
     private val accumR: Array<FloatArray>
@@ -36,10 +39,17 @@ internal class SphereMultiBandBlender(
             w = max(2, w / 2)
             h = max(2, h / 2)
         }
-        accumR = Array(numLevels) { FloatArray(widths[it] * heights[it]) }
-        accumG = Array(numLevels) { FloatArray(widths[it] * heights[it]) }
-        accumB = Array(numLevels) { FloatArray(widths[it] * heights[it]) }
-        accumW = Array(numLevels) { FloatArray(widths[it] * heights[it]) }
+        if (nativeHandle == 0L) {
+            accumR = Array(numLevels) { FloatArray(widths[it] * heights[it]) }
+            accumG = Array(numLevels) { FloatArray(widths[it] * heights[it]) }
+            accumB = Array(numLevels) { FloatArray(widths[it] * heights[it]) }
+            accumW = Array(numLevels) { FloatArray(widths[it] * heights[it]) }
+        } else {
+            accumR = emptyArray()
+            accumG = emptyArray()
+            accumB = emptyArray()
+            accumW = emptyArray()
+        }
     }
 
     /**
@@ -53,6 +63,11 @@ internal class SphereMultiBandBlender(
         valid: BooleanArray,
         seamWeight: FloatArray,
     ) {
+        if (nativeHandle != 0L) {
+            val vBytes = ByteArray(valid.size) { if (valid[it]) 1 else 0 }
+            SphereNativeCore.nativeMbFeed(nativeHandle, linearR, linearG, linearB, vBytes, seamWeight)
+            return
+        }
         val gR = arrayOfNulls<FloatArray>(numLevels)
         val gG = arrayOfNulls<FloatArray>(numLevels)
         val gB = arrayOfNulls<FloatArray>(numLevels)
@@ -142,6 +157,19 @@ internal class SphereMultiBandBlender(
      * mais grosseiro até o nível 0.
      */
     fun blend(): Triple<FloatArray, FloatArray, FloatArray> {
+        if (nativeHandle != 0L) {
+            val n = width * height
+            val outR = FloatArray(n)
+            val outG = FloatArray(n)
+            val outB = FloatArray(n)
+            try {
+                SphereNativeCore.nativeMbBlend(nativeHandle, outR, outG, outB)
+            } finally {
+                SphereNativeCore.nativeMbDestroy(nativeHandle)
+                nativeHandle = 0L
+            }
+            return Triple(outR, outG, outB)
+        }
         var curR = normalizeBand(accumR[numLevels - 1], accumW[numLevels - 1])
         var curG = normalizeBand(accumG[numLevels - 1], accumW[numLevels - 1])
         var curB = normalizeBand(accumB[numLevels - 1], accumW[numLevels - 1])

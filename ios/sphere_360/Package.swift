@@ -16,8 +16,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "sphere_core",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "sphere_360",
             dependencies: [
+                "sphere_core",
                 .product(name: "FlutterFramework", package: "FlutterFramework")
             ],
             resources: [
@@ -36,5 +41,6 @@ let package = Package(
             name: "sphere_360Tests",
             dependencies: ["sphere_360"]
         )
-    ]
+    ],
+    cxxLanguageStandard: .cxx17
 )

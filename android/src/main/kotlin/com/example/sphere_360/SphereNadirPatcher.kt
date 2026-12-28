@@ -61,6 +61,22 @@ internal object SphereNadirPatcher {
         if (clampedPatch <= 0.0) {
             return Result(applied = false, patchDegrees = 0.0, fillColor = 0, modifiedPixels = 0)
         }
+        if (SphereNativeCore.isAvailable) {
+            val covBytes = ByteArray(covered.size) { if (covered[it]) 1 else 0 }
+            val outDeg = DoubleArray(1)
+            val patched = SphereNativeCore.nativePatchNadir(pixels, covBytes, width, height, outDeg)
+            if (patched > 0) {
+                for (i in covered.indices) {
+                    if (covBytes[i] != 0.toByte()) covered[i] = true
+                }
+            }
+            return Result(
+                applied = patched > 0,
+                patchDegrees = if (patched > 0) outDeg[0] else 0.0,
+                fillColor = 0,
+                modifiedPixels = patched,
+            )
+        }
         val clampedFeather = featherDegrees.coerceIn(0.0, 15.0)
         val clampedSample = sampleRingDegrees.coerceIn(2.0, 20.0)
 
