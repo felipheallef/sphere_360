@@ -33,6 +33,8 @@ internal class SphereReferencePanoramaGenerator {
         sessionDirectory: File,
         requested: String,
         refinementMode: SpherePoseRefinementMode = SpherePoseRefinementMode.VISUAL_REFINEMENT,
+        // [w, x, y, z] por índice de `frames`, já corrigidas pelo alinhamento em Dart.
+        alignedOrientations: List<List<Double>?>? = null,
     ): Map<String, Any> {
         require(sessionDirectory.isDirectory) { "Diretório da sessão não encontrado." }
         val manifest = JSONObject(File(sessionDirectory, "session.json").readText())
@@ -47,10 +49,15 @@ internal class SphereReferencePanoramaGenerator {
             val path = resolveFramePath(sessionDirectory, raw.optString("path"))
             if (!path.isFile) continue
             val bitmap = loadOrientedBitmap(path)
-            val q = Quaternion(
-                orientation.getDouble("w"), orientation.getDouble("x"),
-                orientation.getDouble("y"), orientation.getDouble("z"),
-            ).normalized()
+            val aligned = alignedOrientations?.getOrNull(index)
+            val q = if (aligned != null) {
+                Quaternion(aligned[0], aligned[1], aligned[2], aligned[3]).normalized()
+            } else {
+                Quaternion(
+                    orientation.getDouble("w"), orientation.getDouble("x"),
+                    orientation.getDouble("y"), orientation.getDouble("z"),
+                ).normalized()
+            }
             val k = intrinsics(manifest, calibration, bitmap, path)
             bitmap.recycle()
             frames += Frame(path, q, k)
@@ -131,6 +138,7 @@ internal class SphereReferencePanoramaGenerator {
             .put("lowResolution", "${lowW}x${lowH}")
             .put("exposureGains", gains.toList())
             .put("gpano", true)
+            .put("dartAlignment", alignedOrientations != null)
             .put("warnings", listOf("DpSeamFinder COLOR_GRAD exato do OpenCV não está incluído; labels usam ICM determinístico compatível com a especificação de referência."))
             .put("pose_refinement", poseReport(poseResult, refinementMode, frames.size))
         val reportFile = File(sessionDirectory, "composition_report.json")

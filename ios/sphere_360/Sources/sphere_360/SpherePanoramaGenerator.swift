@@ -76,6 +76,8 @@ final class SpherePanoramaGenerator {
     sessionDirectory: URL,
     requestedStrategy: String,
     requestedRefinement: String,
+    // [w, x, y, z] por índice de `frames`, já corrigidas pelo alinhamento em Dart.
+    alignedOrientations: [[Double]?]? = nil,
     progress: ((String, Double) -> Void)? = nil
   ) throws -> [String: Any] {
     let start = Date()
@@ -92,7 +94,7 @@ final class SpherePanoramaGenerator {
     guard fovH > 0, fovV > 0 else { throw failure("FOV horizontal/vertical ausente na sessão.") }
 
     var frames: [Frame] = []
-    for raw in rawFrames {
+    for (index, raw) in rawFrames.enumerated() {
       guard let pose = raw["orientation"] as? [String: Any],
             let w = (pose["w"] as? NSNumber)?.doubleValue,
             let x = (pose["x"] as? NSNumber)?.doubleValue,
@@ -104,7 +106,11 @@ final class SpherePanoramaGenerator {
         ? provided : sessionDirectory.appendingPathComponent(provided.lastPathComponent)
       guard let raster = loadRaster(file) else { continue }
       let k = makeIntrinsics(calibration: calibration, imageURL: file, width: raster.width, height: raster.height, fovH: fovH, fovV: fovV)
-      frames.append(Frame(url: file, image: raster, q: Quaternion(w: w, x: x, y: y, z: z).normalized(), k: k))
+      var q = Quaternion(w: w, x: x, y: y, z: z)
+      if let aligned = alignedOrientations, index < aligned.count, let a = aligned[index], a.count == 4 {
+        q = Quaternion(w: a[0], x: a[1], y: a[2], z: a[3])
+      }
+      frames.append(Frame(url: file, image: raster, q: q.normalized(), k: k))
     }
     guard !frames.isEmpty else { throw failure("Nenhuma fotografia válida com orientação sincronizada.") }
 
@@ -243,6 +249,7 @@ final class SpherePanoramaGenerator {
       "lowResolution": "\(lowW)x\(lowH)", "exposureGains": gains,
       "gpano": true, "offline": true, "processingTimeMs": elapsed,
       "pose_refinement": poseReport,
+      "dartAlignment": alignedOrientations != nil,
       "warnings": warnings,
     ]
     let reportURL = sessionDirectory.appendingPathComponent("panorama_report.json")

@@ -158,6 +158,7 @@ class SphereSessionStore {
       'panorama_reference_pdi.jpg',
       'panorama_ai.jpg',
       'panorama_ai_report.json',
+      'pose_alignment_report.json',
     ];
     for (final name in generatedFiles) {
       final file = File('${directory.path}/$name');

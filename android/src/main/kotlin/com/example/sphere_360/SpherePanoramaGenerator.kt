@@ -33,6 +33,7 @@ internal class SpherePanoramaGenerator {
         sessionDirectoryPath: String,
         strategyId: String?,
         poseRefinementId: String?,
+        alignedOrientations: List<List<Double>?>?,
         result: MethodChannel.Result,
     ) {
         executor.execute {
@@ -58,6 +59,7 @@ internal class SpherePanoramaGenerator {
                     sessionDirectory,
                     SphereCompositionStrategy.resolve(strategyId),
                     SpherePoseRefinementMode.parse(poseRefinementId),
+                    alignedOrientations,
                 )
                 backups.forEach { (_, backup) -> backup.delete() }
                 mainHandler.post { result.success(generated) }
@@ -88,10 +90,12 @@ internal class SpherePanoramaGenerator {
         sessionDirectory: File,
         resolution: SphereCompositionStrategy.Resolution,
         poseRefinementMode: SpherePoseRefinementMode,
+        alignedOrientations: List<List<Double>?>?,
     ): Map<String, Any> = SphereReferencePanoramaGenerator().generate(
         sessionDirectory,
         resolution.requested,
         poseRefinementMode,
+        alignedOrientations,
     )
 
     // Mantido apenas para comparação/rollback local; não é chamado pelo

@@ -62,12 +62,14 @@ public class Sphere360Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       }
       let strategy = args["strategy"] as? String ?? "KOTLIN_REFERENCE_PDI"
       let refinement = args["poseRefinement"] as? String ?? "VISUAL_REFINEMENT"
+      let alignedOrientations = (args["alignedOrientations"] as? [Any])?.map { $0 as? [Double] }
       panoramaQueue.async {
         do {
           let response = try SpherePanoramaGenerator().generate(
             sessionDirectory: URL(fileURLWithPath: directory, isDirectory: true),
             requestedStrategy: strategy,
             requestedRefinement: refinement,
+            alignedOrientations: alignedOrientations,
             progress: { [weak self] stage, fraction in
               DispatchQueue.main.async { self?.progressSink?(["stage": stage, "progress": fraction]) }
             }

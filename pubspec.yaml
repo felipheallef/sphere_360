@@ -15,11 +15,23 @@ dependencies:
   path_provider: ^2.1.6
   image_size_getter: ^2.4.1
   talker_flutter: ^5.3.0
+  # Pinned: OpenCV bindings used by the Dart alignment prototype.
+  dartcv4: 2.3.3
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
+
+# Native modules compiled into dartcv4. These settings are only read from the
+# root package, so every app that uses this plugin must repeat them.
+hooks:
+  user_defines:
+    dartcv4:
+      include_modules:
+        - imgproc
+        - imgcodecs
+        - features2d
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
