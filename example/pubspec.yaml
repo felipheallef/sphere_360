@@ -32,6 +32,7 @@ dependencies:
   share_plus: ^13.3.1
   talker_flutter: ^5.3.0
   talker_bloc_logger: ^5.3.0
+  archive: ^4.7.1
 
 dev_dependencies:
   integration_test:

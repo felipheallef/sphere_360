@@ -4,6 +4,7 @@ import 'package:flutter/painting.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:sphere_360/sphere_360.dart';
 
+import '../data/session_export.dart';
 import 'session_gallery_state.dart';
 
 class SessionGalleryCubit extends Cubit<SessionGalleryState> {
@@ -87,6 +88,26 @@ class SessionGalleryCubit extends Cubit<SessionGalleryState> {
           message: error.toString(),
         ),
       );
+    }
+  }
+
+  /// Path of a zip with the whole session, or null when it fails.
+  Future<String?> export(SphereStoredSession session) async {
+    emit(
+      state.copyWith(operation: GalleryOperation.exporting, clearMessage: true),
+    );
+    try {
+      final path = await exportSession(session);
+      emit(state.copyWith(operation: GalleryOperation.none));
+      return path;
+    } catch (error) {
+      emit(
+        state.copyWith(
+          operation: GalleryOperation.none,
+          message: 'Não foi possível exportar a sessão: $error',
+        ),
+      );
+      return null;
     }
   }
 

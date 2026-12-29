@@ -2,7 +2,7 @@ import 'package:sphere_360/sphere_360.dart';
 
 enum SessionGalleryStatus { loading, ready, refreshing, error }
 
-enum GalleryOperation { none, generating, deleting }
+enum GalleryOperation { none, generating, deleting, exporting }
 
 class SessionGalleryState {
   const SessionGalleryState({

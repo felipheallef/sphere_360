@@ -7,6 +7,7 @@ import 'package:sphere_360/sphere_360.dart';
 
 import '../bloc/session_gallery_cubit.dart';
 import '../bloc/session_gallery_state.dart';
+import '../data/session_export.dart';
 
 class SessionGalleryScreen extends StatefulWidget {
   const SessionGalleryScreen({
@@ -33,12 +34,24 @@ class _SessionGalleryScreenState extends State<SessionGalleryScreen> {
     );
   }
 
-  Future<void> _sharePanorama(String path) async {
+  Future<void> _exportSession() async {
+    final session = _galleryCubit.state.selectedSession ?? widget.session;
+    if (_galleryCubit.state.operation != GalleryOperation.none) return;
+    final path = await _galleryCubit.export(session);
+    if (path == null || !mounted) return;
+    await _share(path, mimeType: 'application/zip', subject: 'Sessão 360°');
+  }
+
+  Future<void> _share(
+    String path, {
+    required String mimeType,
+    required String subject,
+  }) async {
     try {
       await SharePlus.instance.share(
         ShareParams(
-          files: [XFile(path, mimeType: 'image/jpeg')],
-          subject: 'Panorama 360°',
+          files: [XFile(path, mimeType: mimeType)],
+          subject: subject,
         ),
       );
     } catch (error) {
@@ -128,7 +141,24 @@ class _SessionGalleryScreenState extends State<SessionGalleryScreen> {
                 IconButton(
                   tooltip: 'Compartilhar panorama',
                   icon: const Icon(Icons.share_outlined),
-                  onPressed: isBusy ? null : () => _sharePanorama(panorama),
+                  onPressed: isBusy
+                      ? null
+                      : () => _share(
+                          panorama,
+                          mimeType: 'image/jpeg',
+                          subject: 'Panorama 360°',
+                        ),
+                ),
+              if (sessionExportEnabled)
+                IconButton(
+                  tooltip: 'Exportar sessão',
+                  icon: state.operation == GalleryOperation.exporting
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.folder_zip_outlined),
+                  onPressed: isBusy ? null : _exportSession,
                 ),
               IconButton(
                 tooltip: 'Apagar sessão',

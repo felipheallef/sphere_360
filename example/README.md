@@ -21,6 +21,16 @@ O endereço do backend é passado ao Flutter pelo `.vscode/launch.json`. A chave
 `OPENAI_API_KEY` fica exclusivamente em `backend/.env`; nunca a coloque no
 Flutter, no Kotlin, no `launch.json` ou no repositório.
 
+## Exportar uma sessão para depuração
+
+```bash
+flutter run --dart-define=SPHERE_SESSION_EXPORT=true
+```
+
+Com essa flag, a tela "Detalhes da captura" ganha o botão **Exportar sessão**,
+que compartilha um `.zip` com as fotos originais, `session.json`, os relatórios
+e o panorama. Sem a flag, o botão não aparece.
+
 ## Getting Started
 
 This project is a starting point for a Flutter application.
