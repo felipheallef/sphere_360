@@ -46,6 +46,23 @@ void main() {
     });
   }
 
+  // Redmi 23129RA5FL reports the right focal length but a (0, 0) center.
+  test('stitches when the device reports no optical center', () async {
+    const longEdge = 640 / 2 / .7093; // 640 px across syntheticVerticalFov.
+    final session = SyntheticSession.create(
+      directory,
+      calibration: const {
+        'intrinsicCalibration': [longEdge, longEdge, 0, 0, 0],
+        'preCorrectionActiveArray': [0, 0, 640, 480],
+      },
+    );
+    final result = await generate('VISUAL_REFINEMENT');
+    final error = session.panoramaError(result.path);
+    printOnFailure('error $error');
+    expect(error, lessThan(12));
+    expect(reportOf(result)['pose_refinement']['status'], 'SUCCESS');
+  });
+
   test('writes a 4K 360° JPEG and reports ordered progress', () async {
     SyntheticSession.create(directory, photos: 8, sensorErrorDegrees: 0);
     final events = <Map<String, dynamic>>[];

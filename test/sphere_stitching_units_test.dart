@@ -156,6 +156,23 @@ void main() {
       expect((left.p1, left.p2), (-.02, .01));
     });
 
+    test('replaces intrinsics that cannot be real', () {
+      final centered = lens(
+        calibrated({
+          'intrinsicCalibration': [2766.0, 2766.0, 0.0, 0.0, 0.0],
+        }),
+      );
+      expect((centered.cx, centered.cy), (149.95, 199.95));
+      expect(centered.fx, closeTo(276.6, 1e-9));
+
+      final byFieldOfView = lens(
+        calibrated({
+          'intrinsicCalibration': [0.0, 0.0, 0.0, 0.0, 0.0],
+        }),
+      );
+      expect(byFieldOfView.fy, lens(fieldOfView).fy);
+    });
+
     test('ignores distortion already corrected by the device', () {
       expect(lens(calibrated()).hasDistortion, isTrue);
       final corrected = lens(

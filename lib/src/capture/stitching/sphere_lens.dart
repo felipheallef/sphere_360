@@ -59,7 +59,7 @@ class SphereLens {
   }) {
     final calibration = manifest['cameraCalibration'] as Map<String, dynamic>?;
     final raw = _numbers(calibration, 'intrinsicCalibration');
-    if (calibration == null || raw.length < 4) {
+    if (calibration == null || raw.length < 4 || !_plausibleFocal(raw)) {
       return _fromFieldOfView(manifest, width, height);
     }
 
@@ -67,6 +67,13 @@ class SphereLens {
     // binned, cropped or reduced.
     var (refWidth, refHeight) = _referenceSize(calibration, width, height);
     var [fx, fy, cx, cy, ...] = raw;
+    // Some devices report a real focal length but a (0, 0) optical center,
+    // which would shift every photo by half its field of view.
+    if ((cx / refWidth - .5).abs() > _maxCenterOffset ||
+        (cy / refHeight - .5).abs() > _maxCenterOffset) {
+      cx = (refWidth - 1) / 2;
+      cy = (refHeight - 1) / 2;
+    }
     final rotated = width < height && refWidth > refHeight;
     final rotated270 =
         exifOrientation == 8 ||
@@ -110,6 +117,15 @@ class SphereLens {
       p2: p2,
     );
   }
+
+  /// Largest believable distance between the optical center and the middle of
+  /// the sensor, as a fraction of its size. Real lenses stay within a few
+  /// percent.
+  static const _maxCenterOffset = .1;
+
+  /// Sensor pixels are square, so both focal lengths must nearly match.
+  static bool _plausibleFocal(List<double> raw) =>
+      raw[0] > 0 && raw[1] > 0 && (raw[0] / raw[1] - 1).abs() < .1;
 
   static SphereLens _fromFieldOfView(
     Map<String, dynamic> manifest,

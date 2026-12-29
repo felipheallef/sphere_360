@@ -38,6 +38,7 @@ class SyntheticSession {
     int width = 480,
     int height = 640,
     List<double> exposures = const [1],
+    Map<String, Object?>? calibration,
   }) {
     final random = math.Random(7);
     final scene = _Scene(random);
@@ -85,7 +86,7 @@ class SyntheticSession {
         'createdAt': '2026-01-01T00:00:00.000Z',
         'horizontalFov': syntheticHorizontalFov,
         'verticalFov': syntheticVerticalFov,
-        'cameraCalibration': null,
+        'cameraCalibration': calibration,
         'frames': frames,
       }),
     );
