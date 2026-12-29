@@ -7,23 +7,41 @@ import '../../orientation/sphere_orientation.dart';
 import '../../orientation/sphere_orientation_history.dart';
 import 'sphere_capture_guide.dart';
 import 'sphere_capture_stability.dart';
+import 'sphere_device_angle_validator.dart';
 
 class SphereGuidedEvaluation {
   final SphereCaptureReadiness readiness;
   final bool shouldCapture;
   final String? blockReason;
+  final double stabilizationProgress;
+  final Duration remainingStableDuration;
+  final Duration totalStableDuration;
+  final SphereDeviceAngleValidation? angleValidation;
 
   const SphereGuidedEvaluation({
     required this.readiness,
     this.shouldCapture = false,
     this.blockReason,
+    this.stabilizationProgress = 0.0,
+    this.remainingStableDuration = Duration.zero,
+    this.totalStableDuration = Duration.zero,
+    this.angleValidation,
   });
+
+  bool get isAngleValid => angleValidation?.isValid ?? true;
 }
 
-/// Controla estabilidade, alinhamento angular e janela de disparo automático
-/// para a captura guiada 360°.
+/// Controla estabilidade, alinhamento angular, validação de inclinação em
+/// relação à primeira foto e janela de disparo automático para a captura 360°.
 class SphereGuidedCaptureTracker {
-  static const int captureCooldownNanos = 1500000000;
+  /// Debounce curto após a captura para evitar disparo duplicado no mesmo alvo
+  /// sem atrasar a transição para o próximo ponto.
+  static const int captureCooldownNanos = 300000000;
+
+  /// Margem extra de histerese aplicada enquanto a contagem regressiva já está
+  /// ativa para que micro-tremores não cancelem a foto faltando frações de segundo.
+  static const double _countdownDirectionHysteresisDeg = 2.5;
+  static const double _countdownSpeedMultiplier = 2.5;
 
   final SphereCaptureStabilityConfig stabilityConfig;
   final SphereOrientationHistory history = SphereOrientationHistory();
@@ -59,9 +77,11 @@ class SphereGuidedCaptureTracker {
     required SphereCaptureGuide? guide,
     required SphereCaptureTarget? activeTarget,
     required bool isBusy,
+    double? referenceRollDegrees,
   }) {
     final previous = _previousSample;
     _previousSample = orientation;
+    final totalDuration = stabilityConfig.requiredStableDuration;
 
     if (guide == null || activeTarget == null || guide.isComplete || isBusy) {
       _alignedSinceNanos = null;
@@ -70,8 +90,18 @@ class SphereGuidedCaptureTracker {
         blockReason: guide != null
             ? 'captura indisponível: alvo/estado ocupado'
             : null,
+        remainingStableDuration: totalDuration,
+        totalStableDuration: totalDuration,
       );
     }
+
+    final angleValidation = SphereDeviceAngleValidator.validate(
+      orientation: orientation,
+      referenceRollDegrees: referenceRollDegrees,
+      target: activeTarget,
+      maxDeviationDegrees: stabilityConfig.maxRollDeviationDegrees,
+      initialMaxDeviationDegrees: stabilityConfig.initialCaptureMaxRollDegrees,
+    );
 
     final direction = SphereCameraDirection.fromOrientation(orientation);
     final match = matchTarget(
@@ -80,44 +110,63 @@ class SphereGuidedCaptureTracker {
       orientation: orientation,
     );
 
-    final directionAligned =
-        match.errorDegrees <= stabilityConfig.angularToleranceDegrees;
-    final rollAligned =
+    final alreadyCounting = _alignedSinceNanos != null;
+    final effectiveAngularTolerance = alreadyCounting
+        ? stabilityConfig.angularToleranceDegrees +
+              _countdownDirectionHysteresisDeg
+        : stabilityConfig.angularToleranceDegrees;
+    final directionAligned = match.errorDegrees <= effectiveAngularTolerance;
+    final targetRollAligned =
         match.rollErrorDegrees == null ||
         match.target.rollToleranceDegrees == null ||
         match.rollErrorDegrees! <= match.target.rollToleranceDegrees!;
-    if (!directionAligned || !rollAligned) {
+    if (!directionAligned || !targetRollAligned || !angleValidation.isValid) {
       _alignedSinceNanos = null;
       return SphereGuidedEvaluation(
         readiness: SphereCaptureReadiness.misaligned,
         blockReason: !directionAligned
             ? 'erro de direção ${match.errorDegrees.toStringAsFixed(1)}°'
+            : !angleValidation.isValid
+            ? 'ângulo lateral ${angleValidation.deviationDegrees.toStringAsFixed(1)}° '
+                  '(margem ±${angleValidation.maxAllowedDeviationDegrees.toStringAsFixed(0)}°)'
             : 'roll ${match.rollErrorDegrees!.toStringAsFixed(1)}° '
                   '(limite ${match.target.rollToleranceDegrees!.toStringAsFixed(1)}°)',
+        remainingStableDuration: totalDuration,
+        totalStableDuration: totalDuration,
+        angleValidation: angleValidation,
       );
     }
 
     final angularSpeed =
         orientation.angularVelocityDegreesPerSecond ??
         calculateAngularSpeed(previous, orientation);
+    final effectiveMaxSpeed = alreadyCounting
+        ? stabilityConfig.maximumAngularSpeedDegreesPerSecond *
+              _countdownSpeedMultiplier
+        : stabilityConfig.maximumAngularSpeedDegreesPerSecond;
 
-    if (angularSpeed == null ||
-        angularSpeed > stabilityConfig.maximumAngularSpeedDegreesPerSecond) {
+    if (angularSpeed == null || angularSpeed > effectiveMaxSpeed) {
       _alignedSinceNanos = null;
       return SphereGuidedEvaluation(
         readiness: SphereCaptureReadiness.moving,
         blockReason: angularSpeed == null
             ? 'sem intervalo válido entre amostras do sensor'
             : 'movimento ${angularSpeed.toStringAsFixed(1)}°/s',
+        remainingStableDuration: totalDuration,
+        totalStableDuration: totalDuration,
+        angleValidation: angleValidation,
       );
     }
 
     final now = orientation.timestampNanos;
     if (now < _nextAllowedCaptureAtNanos) {
       _alignedSinceNanos = null;
-      return const SphereGuidedEvaluation(
+      return SphereGuidedEvaluation(
         readiness: SphereCaptureReadiness.moving,
         blockReason: 'cooldown ativo',
+        remainingStableDuration: totalDuration,
+        totalStableDuration: totalDuration,
+        angleValidation: angleValidation,
       );
     }
 
@@ -126,18 +175,33 @@ class SphereGuidedCaptureTracker {
     final requiredStableNanos =
         stabilityConfig.requiredStableDuration.inMicroseconds * 1000;
     if (stableDuration < requiredStableNanos) {
+      final progress = requiredStableNanos <= 0
+          ? 1.0
+          : (stableDuration / requiredStableNanos).clamp(0.0, 1.0).toDouble();
+      final remainingMicros = math.max(
+        0,
+        ((requiredStableNanos - stableDuration) / 1000).ceil(),
+      );
       return SphereGuidedEvaluation(
         readiness: SphereCaptureReadiness.stabilizing,
         blockReason:
             'estabilidade ${stableDuration ~/ 1000000}ms/${requiredStableNanos ~/ 1000000}ms',
+        stabilizationProgress: progress,
+        remainingStableDuration: Duration(microseconds: remainingMicros),
+        totalStableDuration: totalDuration,
+        angleValidation: angleValidation,
       );
     }
 
     _alignedSinceNanos = null;
     _nextAllowedCaptureAtNanos = now + captureCooldownNanos;
-    return const SphereGuidedEvaluation(
+    return SphereGuidedEvaluation(
       readiness: SphereCaptureReadiness.ready,
       shouldCapture: true,
+      stabilizationProgress: 1.0,
+      remainingStableDuration: Duration.zero,
+      totalStableDuration: totalDuration,
+      angleValidation: angleValidation,
     );
   }
 

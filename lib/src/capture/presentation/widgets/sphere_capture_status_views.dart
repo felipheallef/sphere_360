@@ -6,6 +6,7 @@ import '../../../orientation/sphere_orientation.dart';
 import '../../coverage/sphere_capture_coverage_report.dart';
 import '../../guidance/sphere_capture_guide.dart';
 import '../../guidance/sphere_capture_stability.dart';
+import '../../guidance/sphere_guided_capture_tracker.dart';
 import '../../guidance/sphere_sweep_capture_tracker.dart';
 import '../../models/sphere_capture_session.dart';
 import '../../planning/sphere_capture_plan_runner.dart';
@@ -30,6 +31,7 @@ class SphereCaptureWorkspace extends StatelessWidget {
   final double verticalFov;
   final SphereCaptureReadiness readiness;
   final SphereCaptureStabilityConfig stabilityConfig;
+  final SphereGuidedEvaluation? evaluation;
   final String? orientationError;
   final bool isPlanningCapture;
   final bool isCapturing;
@@ -59,6 +61,7 @@ class SphereCaptureWorkspace extends StatelessWidget {
     required this.verticalFov,
     required this.readiness,
     required this.stabilityConfig,
+    this.evaluation,
     required this.orientationError,
     required this.isPlanningCapture,
     required this.isCapturing,
@@ -100,6 +103,7 @@ class SphereCaptureWorkspace extends StatelessWidget {
                   verticalFov: verticalFov,
                   readiness: readiness,
                   stabilityConfig: stabilityConfig,
+                  evaluation: evaluation,
                   isPlanningCapture: isPlanningCapture,
                 ),
         ),

@@ -1,7 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../../guidance/sphere_capture_guide.dart';
+import 'sphere_capture_overlay.dart';
 
+/// Painel acessível de progresso dos pontos da esfera (sem sequência numérica):
+/// círculos laranja para pontos pendentes, anel azul-ciano complementar no
+/// ponto ativo e check esmeralda nos pontos já capturados.
 class SphereCoveragePanel extends StatelessWidget {
   final SphereCaptureGuide guide;
   final String? activeTargetId;
@@ -23,7 +27,7 @@ class SphereCoveragePanel extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.75),
+        color: Colors.black.withValues(alpha: 0.78),
         borderRadius: BorderRadius.circular(16),
       ),
       child: Column(
@@ -32,7 +36,7 @@ class SphereCoveragePanel extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               const Text(
-                'Cobertura da captura',
+                'Progresso da captura',
                 style: TextStyle(
                   color: Colors.white,
                   fontWeight: FontWeight.bold,
@@ -40,7 +44,10 @@ class SphereCoveragePanel extends StatelessWidget {
               ),
               Text(
                 '${guide.capturedCount}/${guide.totalCount}',
-                style: const TextStyle(color: Colors.white70),
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
               ),
             ],
           ),
@@ -52,7 +59,7 @@ class SphereCoveragePanel extends StatelessWidget {
             minHeight: 5,
             borderRadius: BorderRadius.circular(8),
             backgroundColor: Colors.white24,
-            color: Colors.greenAccent,
+            color: SphereAccessibleColors.timerComplementary,
           ),
 
           const SizedBox(height: 8),
@@ -62,14 +69,33 @@ class SphereCoveragePanel extends StatelessWidget {
                 width: 12,
                 height: 12,
                 decoration: BoxDecoration(
-                  color: activeTargetAligned ? Colors.green : Colors.amber,
+                  color: activeTargetAligned
+                      ? SphereAccessibleColors.readyEmerald
+                      : SphereAccessibleColors.targetOrange,
                   shape: BoxShape.circle,
+                  border: Border.all(
+                    color: SphereAccessibleColors.timerComplementary,
+                    width: 1.5,
+                  ),
                 ),
               ),
               const SizedBox(width: 6),
               Text(
-                activeTargetAligned ? 'Alvo atual alinhado' : 'Alvo atual',
-                style: const TextStyle(color: Colors.white70, fontSize: 11),
+                activeTargetAligned
+                    ? 'Ponto atual alinhado'
+                    : 'Próximo ponto',
+                style: const TextStyle(color: Colors.white70, fontSize: 11.5),
+              ),
+              const SizedBox(width: 12),
+              const Icon(
+                Icons.check_circle_rounded,
+                size: 13,
+                color: SphereAccessibleColors.readyEmerald,
+              ),
+              const SizedBox(width: 4),
+              const Text(
+                'Capturado',
+                style: TextStyle(color: Colors.white70, fontSize: 11.5),
               ),
             ],
           ),
@@ -115,8 +141,8 @@ class SphereCoveragePanel extends StatelessWidget {
 
           Expanded(
             child: Wrap(
-              spacing: 4,
-              runSpacing: 4,
+              spacing: 6,
+              runSpacing: 6,
               children: [
                 for (final target in targets) _buildTargetMarker(target),
               ],
@@ -130,39 +156,50 @@ class SphereCoveragePanel extends StatelessWidget {
   Widget _buildTargetMarker(SphereCaptureTarget target) {
     final captured = guide.isCaptured(target.id);
     final active = target.id == activeTargetId;
-    final activeColor = activeTargetAligned ? Colors.green : Colors.amber;
-    final number = guide.targets.indexOf(target) + 1;
 
-    return Container(
-      width: 25,
-      height: 25,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: active
-            ? activeColor
-            : captured
-            ? Colors.greenAccent.withValues(alpha: 0.25)
-            : Colors.white.withValues(alpha: 0.08),
-        border: Border.all(
-          color: active
-              ? activeColor
-              : captured
-              ? Colors.greenAccent
-              : Colors.white38,
+    return Semantics(
+      label: captured
+          ? 'Ponto capturado'
+          : active
+          ? 'Ponto atual de captura'
+          : 'Ponto pendente',
+      child: Container(
+        key: Key('sphere_coverage_dot_${target.id}'),
+        width: 24,
+        height: 24,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: captured
+              ? SphereAccessibleColors.readyEmerald.withValues(alpha: 0.25)
+              : active
+              ? SphereAccessibleColors.targetOrange
+              : SphereAccessibleColors.targetOrange.withValues(alpha: 0.28),
+          border: Border.all(
+            color: captured
+                ? SphereAccessibleColors.readyEmerald
+                : active
+                ? SphereAccessibleColors.timerComplementary
+                : SphereAccessibleColors.targetOrange.withValues(alpha: 0.85),
+            width: active ? 2.2 : 1.3,
+          ),
         ),
-      ),
-      child: Text(
-        '$number',
-        style: TextStyle(
-          color: active
-              ? Colors.black87
-              : captured
-              ? Colors.greenAccent
-              : Colors.white70,
-          fontSize: 10,
-          fontWeight: active ? FontWeight.w800 : FontWeight.w600,
-        ),
+        child: captured
+            ? const Icon(
+                Icons.check_rounded,
+                size: 14,
+                color: SphereAccessibleColors.readyEmerald,
+              )
+            : active
+            ? Container(
+                width: 7,
+                height: 7,
+                decoration: const BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Colors.white,
+                ),
+              )
+            : null,
       ),
     );
   }

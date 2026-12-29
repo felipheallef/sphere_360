@@ -16,6 +16,8 @@ class FramePersistRequest {
     this.maxLongEdge,
     this.reencode = false,
     this.deleteSource = false,
+    this.maxFileSizeBytes,
+    this.minAdaptiveJpegQuality = 72,
   });
 
   final String sourcePath;
@@ -24,6 +26,8 @@ class FramePersistRequest {
   final int? maxLongEdge;
   final bool reencode;
   final bool deleteSource;
+  final int? maxFileSizeBytes;
+  final int minAdaptiveJpegQuality;
 }
 
 class FramePersistResult {
@@ -129,9 +133,26 @@ class CapturePersistenceIsolate {
           : img.copyResize(processed, height: maxEdge);
     }
 
-    final encoded = Uint8List.fromList(
-      img.encodeJpg(processed, quality: request.jpegQuality.clamp(50, 100)),
+    final initialQuality = request.jpegQuality.clamp(50, 100);
+    var encoded = Uint8List.fromList(
+      img.encodeJpg(processed, quality: initialQuality),
     );
+    final maxBytes = request.maxFileSizeBytes;
+    if (maxBytes != null && maxBytes > 0 && encoded.length > maxBytes) {
+      final minQuality = request.minAdaptiveJpegQuality.clamp(
+        50,
+        initialQuality,
+      );
+      if (minQuality < initialQuality) {
+        final ratio = maxBytes / encoded.length;
+        final adaptedQuality = (initialQuality * ratio)
+            .round()
+            .clamp(minQuality, initialQuality - 5);
+        encoded = Uint8List.fromList(
+          img.encodeJpg(processed, quality: adaptedQuality),
+        );
+      }
+    }
     tempFile.writeAsBytesSync(encoded, flush: true);
     tempFile.renameSync(destination.path);
     _deleteSourceIfRequested(source, destination, request.deleteSource);

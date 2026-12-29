@@ -15,6 +15,7 @@ import '../../orientation/sphere_orientation_history.dart';
 import '../coverage/sphere_capture_coverage_report.dart';
 import '../guidance/sphere_capture_guide.dart';
 import '../models/sphere_capture_session.dart';
+import '../models/sphere_photo_capture_config.dart';
 import '../validation/sphere_capture_visual_validation.dart';
 import 'sphere_panorama_service.dart';
 import 'sphere_session_store.dart';
@@ -24,9 +25,11 @@ import 'sphere_session_store.dart';
 class SphereCaptureFinalizer {
   const SphereCaptureFinalizer({
     this.store = const SphereSessionStore(),
+    this.photoConfig = const SpherePhotoCaptureConfig.accessible(),
   });
 
   final SphereSessionStore store;
+  final SpherePhotoCaptureConfig photoConfig;
 
   SphereCameraBackend createCameraBackend({
     required SphereCameraBackendKind defaultBackend,
@@ -101,24 +104,31 @@ class SphereCaptureFinalizer {
     }
 
     final sessionDirectory = await store.sessionDirectory(sessionId);
-    final imagePath = '${sessionDirectory.path}/frame_$frameNumber.jpg';
+    final imagePath =
+        '${sessionDirectory.path}/frame_$frameNumber.${photoConfig.fileExtension}';
     final persisted = await CapturePersistenceIsolate().persistFrame(
       FramePersistRequest(
         sourcePath: picture.path,
         destinationPath: imagePath,
+        jpegQuality: photoConfig.jpegQuality,
+        maxLongEdge: photoConfig.maxLongEdge,
+        reencode: photoConfig.reencode,
+        maxFileSizeBytes: photoConfig.maxFileSizeBytes,
+        minAdaptiveJpegQuality: photoConfig.minAdaptiveJpegQuality,
         deleteSource: true,
       ),
     );
     final savedImage = File(persisted.destinationPath);
+    final resolvedDims = persisted.width != null && persisted.height != null
+        ? (persisted.width!, persisted.height!)
+        : _readJpegDimensions(savedImage);
 
-    if (frameNumber == 1 && kDebugMode) {
-      final dims = _readJpegDimensions(savedImage);
-      if (dims != null) {
-        SphereLogger.debug(
-          'JPEG armazenado: ${dims.$1}x${dims.$2}',
-          tag: 'Capture',
-        );
-      }
+    if (frameNumber == 1 && kDebugMode && resolvedDims != null) {
+      final sizeKb = (persisted.byteLength / 1024).round();
+      SphereLogger.debug(
+        'JPEG armazenado: ${resolvedDims.$1}x${resolvedDims.$2} ($sizeKb KB)',
+        tag: 'Capture',
+      );
     }
 
     return SphereCapturedFrame(
@@ -127,8 +137,8 @@ class SphereCaptureFinalizer {
       targetId: target?.id,
       orientation: capturedPose,
       cameraId: backend.cameraId,
-      imageWidth: picture.width,
-      imageHeight: picture.height,
+      imageWidth: resolvedDims?.$1 ?? picture.width,
+      imageHeight: resolvedDims?.$2 ?? picture.height,
       sensorTimestamp: picture.sensorTimestamp,
       sensorTimestampSource: picture.sensorTimestampSource,
       effectiveDistortionCorrectionMode:

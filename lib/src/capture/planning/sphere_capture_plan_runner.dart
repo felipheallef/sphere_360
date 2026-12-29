@@ -77,6 +77,7 @@ class CapturePlanRequest {
   final double initialHeading;
   final bool useGuided16;
   final SphereCaptureMode mode;
+  final SphereLensPreset? lensPreset;
 
   const CapturePlanRequest({
     required this.horizontalFov,
@@ -85,6 +86,7 @@ class CapturePlanRequest {
     required this.initialHeading,
     required this.useGuided16,
     this.mode = SphereCaptureMode.fullSphere,
+    this.lensPreset,
   });
 }
 
@@ -139,6 +141,7 @@ class PreparedCaptureGuide {
   final String planId;
   final double horizontalFov;
   final double verticalFov;
+  final SphereLensPreset? lensPreset;
   final String? infoMessage;
 
   const PreparedCaptureGuide({
@@ -147,12 +150,13 @@ class PreparedCaptureGuide {
     required this.planId,
     required this.horizontalFov,
     required this.verticalFov,
+    this.lensPreset,
     this.infoMessage,
   });
 }
 
 /// Calcula o plano de captura ideal em isolate dedicado e devolve o guia
-/// pronto para uso (ou `null` se nenhum plano de até 48 fotos cobrir a esfera).
+/// pronto para uso (enforcing 16 fotos na lente 0.5x e 18 fotos na lente 1.0x).
 Future<PreparedCaptureGuide?> prepareGuidedCapturePlan({
   required SphereOrientation orientation,
   required CameraOptics optics,
@@ -160,11 +164,19 @@ Future<PreparedCaptureGuide?> prepareGuidedCapturePlan({
   required double angularToleranceDegrees,
   required bool useGuided16,
   SphereCaptureMode mode = SphereCaptureMode.fullSphere,
+  SphereLensPreset? lensPreset,
+  String? cameraLabel,
 }) async {
   final geometry = resolveEffectivePortraitFov(optics, backend: backend);
   final horizontalFov = geometry.horizontalFovDegrees;
   final verticalFov = geometry.verticalFovDegrees;
   final direction = SphereCameraDirection.fromOrientation(orientation);
+  final resolvedLens =
+      lensPreset ??
+      SphereLensPreset.detect(
+        label: cameraLabel,
+        portraitHorizontalFov: horizontalFov,
+      );
 
   final stopwatch = Stopwatch()..start();
   final computed = await runCapturePlanComputation(
@@ -175,27 +187,32 @@ Future<PreparedCaptureGuide?> prepareGuidedCapturePlan({
       initialHeading: direction.heading,
       useGuided16: useGuided16,
       mode: mode,
+      lensPreset: resolvedLens,
     ),
   );
   stopwatch.stop();
   if (computed == null) return null;
 
   final guide = computed.toGuide();
+  if (mode == SphereCaptureMode.fullSphere &&
+      guide.totalCount != resolvedLens.expectedPhotoCount) {
+    throw StateError(
+      'Plano inválido para ${resolvedLens.name}: esperado '
+      '${resolvedLens.expectedPhotoCount} fotos, obtido ${guide.totalCount}.',
+    );
+  }
   final infoMessage = mode == SphereCaptureMode.horizontal
       ? 'Modo rápido: ${guide.targets.length} fotos na horizontal '
             '(você pode finalizar antes para capturar só um trecho).'
-      : computed.nominalCoveragePercent != null &&
-            computed.robustCoveragePercent != null
-      ? 'Plano otimizado: ${guide.targets.length} fotos, '
-            'cobertura estimada de '
-            '${computed.nominalCoveragePercent!.toStringAsFixed(1)}% '
-            '(robusta: ${computed.robustCoveragePercent!.toStringAsFixed(1)}%).'
-      : null;
+      : resolvedLens == SphereLensPreset.ultraWide05x
+      ? 'Lente 0.5x: ${guide.targets.length} fotos (esfera 360° completa).'
+      : 'Lente 1.0x: ${guide.targets.length} fotos (esfera 360° completa).';
 
   if (kDebugMode) {
     SphereLogger.info(
       'Plano ${computed.planId}; ${guide.targets.length} fotos; '
-      'FOV ${horizontalFov.toStringAsFixed(2)}° x '
+      'lente=${resolvedLens.name}; '
+      'FOV retrato ${horizontalFov.toStringAsFixed(2)}° x '
       '${verticalFov.toStringAsFixed(2)}° '
       '(${stopwatch.elapsedMilliseconds} ms)',
       tag: 'Planner',
@@ -204,10 +221,13 @@ Future<PreparedCaptureGuide?> prepareGuidedCapturePlan({
 
   return PreparedCaptureGuide(
     guide: guide,
-    initialTarget: guide.nearest(direction, orientation: orientation)?.target,
+    initialTarget:
+        guide.nextSequentialTarget() ??
+        guide.nearest(direction, orientation: orientation)?.target,
     planId: computed.planId,
     horizontalFov: horizontalFov,
     verticalFov: verticalFov,
+    lensPreset: resolvedLens,
     infoMessage: infoMessage,
   );
 }
@@ -240,6 +260,33 @@ ComputedCapturePlan? computeCapturePlanInIsolate(CapturePlanRequest request) {
             id: '${planId}_$i',
             heading: ((initialHeading + i * 360.0 / count) % 360 + 360) % 360,
             elevation: 0,
+            sourcePlanId: planId,
+          ),
+      ],
+    );
+  }
+
+  final lensPreset = request.lensPreset;
+  if (lensPreset != null) {
+    final guide = switch (lensPreset) {
+      SphereLensPreset.ultraWide05x => SphereCaptureGuide.fromUltraWide05x(
+        initialHeading: initialHeading,
+      ),
+      SphereLensPreset.standard1x => SphereCaptureGuide.fromStandard1x(
+        initialHeading: initialHeading,
+      ),
+    };
+    final planId = guide.targets.first.sourcePlanId ?? lensPreset.name;
+    return ComputedCapturePlan(
+      planId: planId,
+      useGuided16: false,
+      initialHeading: initialHeading,
+      targets: [
+        for (final target in guide.targets)
+          ComputedCaptureTarget(
+            id: target.id,
+            heading: target.heading,
+            elevation: target.elevation,
             sourcePlanId: planId,
           ),
       ],

@@ -15,11 +15,14 @@ class FlutterCameraBackend implements SphereCameraBackend {
   FlutterCameraBackend({
     CameraLensDirection lensDirection = CameraLensDirection.back,
     String? preferredCameraId,
+    ResolutionPreset resolutionPreset = ResolutionPreset.max,
   }) : _lensDirection = lensDirection,
-       _preferredCameraId = preferredCameraId;
+       _preferredCameraId = preferredCameraId,
+       _resolutionPreset = resolutionPreset;
 
   final CameraLensDirection _lensDirection;
   final String? _preferredCameraId;
+  final ResolutionPreset _resolutionPreset;
   final CameraOpticsService _opticsService = CameraOpticsService();
 
   CameraController? _controller;
@@ -61,7 +64,7 @@ class FlutterCameraBackend implements SphereCameraBackend {
 
     final controller = CameraController(
       description,
-      ResolutionPreset.max,
+      _resolutionPreset,
       enableAudio: false,
     );
 

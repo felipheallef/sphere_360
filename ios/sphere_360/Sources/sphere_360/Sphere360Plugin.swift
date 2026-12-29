@@ -47,8 +47,7 @@ public class Sphere360Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       }
 
     case "listAdditionalCameras":
-      // iOS uses the Flutter camera plugin backend directly; no Android Camera2 lenses.
-      result([[String: Any]]())
+      result(opticsReader.discoverBackCameras())
 
     case "generatePanorama":
       guard let args = call.arguments as? [String: Any],

@@ -6,6 +6,70 @@ import '../planning/camera_geometry.dart';
 const _degrees = 180.0 / math.pi;
 const _radians = math.pi / 180.0;
 
+/// Preset óptico de lente usado para definir o plano exato de capturas 360°.
+enum SphereLensPreset {
+  /// Lente ultra-wide 0.5x: **16 fotos** cobrindo a esfera 360° completa
+  /// (`8 @ 0°` + `4 @ +50°` + `4 @ -50°`).
+  ultraWide05x,
+
+  /// Lente padrão 1.0x: **18 fotos** cobrindo a esfera 360° completa
+  /// (`8 @ 0°` + `5 @ +50°` + `5 @ -50°`).
+  standard1x;
+
+  /// Número esperado de fotos por sessão 360° completa para esta lente.
+  int get expectedPhotoCount => switch (this) {
+    SphereLensPreset.ultraWide05x => 16,
+    SphereLensPreset.standard1x => 18,
+  };
+
+  /// Valida se a quantidade de fotos capturadas atende ao mínimo exigido para
+  /// esta lente (`16` na 0.5x; `18` na 1.0x).
+  bool isSessionPhotoCountValid(int capturedCount) =>
+      capturedCount >= expectedPhotoCount;
+
+  /// Detecta automaticamente 0.5x vs 1.0x usando prioridade determinística:
+  /// 1. Rótulo explícito da câmera (`Ultrawide`/`0.5x` vs `Principal`/`1x`/`Wide`);
+  /// 2. FOV horizontal já transposto para retrato ([portraitHorizontalFov]) ou
+  ///    transposto automaticamente a partir de [horizontalFov]/[verticalFov] e
+  ///    [sensorOrientationDeg] (evitando classificar sensores 1.0x em paisagem
+  ///    de 70°–79° como ultra-wide!);
+  /// 3. Fallback seguro para [SphereLensPreset.standard1x] (`18` fotos).
+  static SphereLensPreset detect({
+    String? label,
+    double? portraitHorizontalFov,
+    double? horizontalFov,
+    double? verticalFov,
+    int? sensorOrientationDeg,
+  }) {
+    final normalizedLabel = (label ?? '').trim().toLowerCase();
+    if (normalizedLabel.contains('ultra') || normalizedLabel.contains('0.5')) {
+      return SphereLensPreset.ultraWide05x;
+    }
+    if (normalizedLabel.contains('principal') ||
+        normalizedLabel.contains('1x') ||
+        normalizedLabel.contains('1.0') ||
+        normalizedLabel.contains('standard') ||
+        normalizedLabel.contains('wide')) {
+      return SphereLensPreset.standard1x;
+    }
+
+    double? effectivePortraitH = portraitHorizontalFov;
+    if (effectivePortraitH == null && horizontalFov != null) {
+      if (verticalFov != null) {
+        final quarterTurns = ((sensorOrientationDeg ?? 90) / 90).round() % 4;
+        effectivePortraitH = quarterTurns.isOdd ? verticalFov : horizontalFov;
+      } else {
+        effectivePortraitH = horizontalFov;
+      }
+    }
+
+    if (effectivePortraitH != null && effectivePortraitH >= 68.0) {
+      return SphereLensPreset.ultraWide05x;
+    }
+    return SphereLensPreset.standard1x;
+  }
+}
+
 class SphereCameraDirection {
   final double heading;
   final double elevation;
@@ -215,6 +279,80 @@ class SphereCaptureGuide {
     return SphereCaptureGuide._(targets);
   }
 
+  /// Plano dedicado para lente **0.5x ultra-wide** (**16 fotos** — esfera 360° completa):
+  /// - 8 capturas laterais (`0°`, a cada `45°`)
+  /// - 4 capturas superiores (`+50°`, a cada `90°`)
+  /// - 4 capturas inferiores (`-50°`, a cada `90°`, defasadas em `+45°`)
+  ///
+  /// Cobre 100% da esfera 360°×180° (hemisfério superior e inferior) sem buracos.
+  factory SphereCaptureGuide.fromUltraWide05x({
+    required double initialHeading,
+  }) {
+    const planId = 'ultrawide_05x_16';
+    final targets = <SphereCaptureTarget>[];
+
+    void addRing(String ring, double elevation, int count, double phaseOffset) {
+      final step = 360.0 / count;
+      for (var index = 0; index < count; index++) {
+        targets.add(
+          SphereCaptureTarget(
+            id: 'uw05_${ring}_$index',
+            heading:
+                ((initialHeading + index * step + phaseOffset) % 360 + 360) %
+                360,
+            elevation: elevation,
+            sourcePlanId: planId,
+          ),
+        );
+      }
+    }
+
+    // 8 laterais (0°) + 4 superiores (+50°) + 4 inferiores (-50°) = 16 capturas.
+    addRing('lateral', 0, 8, 0);
+    addRing('upper', 50, 4, 0);
+    addRing('lower', -50, 4, 45.0);
+
+    return SphereCaptureGuide._(targets);
+  }
+
+  /// Plano dedicado para lente **1.0x padrão** (**18 fotos** — esfera 360° completa):
+  /// - 8 capturas laterais (`0°`, a cada `45°`)
+  /// - 5 capturas superiores (`+50°`, a cada `72°`, defasadas em `+18°`)
+  /// - 5 capturas inferiores (`-50°`, a cada `72°`, defasadas em `+54°`)
+  ///
+  /// Mantém cobertura esférica simétrica (~99,6% em lentes 4:3 de 56°×71°)
+  /// nos hemisférios superior e inferior, preservando a grade `1024×512` no
+  /// stitcher 4K (`<= 20` quadros) sem gerar cortes quadrados.
+  factory SphereCaptureGuide.fromStandard1x({
+    required double initialHeading,
+  }) {
+    const planId = 'standard_1x_18';
+    final targets = <SphereCaptureTarget>[];
+
+    void addRing(String ring, double elevation, int count, double phaseOffset) {
+      final step = 360.0 / count;
+      for (var index = 0; index < count; index++) {
+        targets.add(
+          SphereCaptureTarget(
+            id: 'std1x_${ring}_$index',
+            heading:
+                ((initialHeading + index * step + phaseOffset) % 360 + 360) %
+                360,
+            elevation: elevation,
+            sourcePlanId: planId,
+          ),
+        );
+      }
+    }
+
+    // 8 laterais (0°) + 5 superiores (+50°) + 5 inferiores (-50°) = 18 capturas.
+    addRing('lateral', 0, 8, 0);
+    addRing('upper', 50, 5, 18.0);
+    addRing('lower', -50, 5, 54.0);
+
+    return SphereCaptureGuide._(targets);
+  }
+
   factory SphereCaptureGuide.fromCameraFov({
     required double initialHeading,
     required double horizontalFov,
@@ -293,6 +431,10 @@ class SphereCaptureGuide {
 
   bool get isComplete => capturedCount == totalCount;
 
+  /// Valida se a sessão capturada atingiu a contagem esperada pelo plano.
+  bool hasRequiredPhotoCount(int capturedPhotos) =>
+      isComplete && capturedPhotos >= totalCount;
+
   bool isCaptured(String targetId) {
     return _captured.contains(targetId);
   }
@@ -311,6 +453,29 @@ class SphereCaptureGuide {
     if (targets.any((target) => target.id == targetId)) {
       _captured.add(targetId);
     }
+  }
+
+  /// Retorna o próximo alvo ainda não capturado seguindo a ordem contínua do
+  /// plano (do primeiro ao último ponto), garantindo que a seta direcional
+  /// guie o usuário de maneira previsível sem saltos bruscos.
+  SphereCaptureTarget? nextSequentialTarget({String? afterTargetId}) {
+    if (targets.isEmpty) return null;
+
+    var startIndex = 0;
+    if (afterTargetId != null) {
+      final index = targets.indexWhere((target) => target.id == afterTargetId);
+      if (index >= 0) {
+        startIndex = (index + 1) % targets.length;
+      }
+    }
+
+    for (var offset = 0; offset < targets.length; offset++) {
+      final candidate = targets[(startIndex + offset) % targets.length];
+      if (!_captured.contains(candidate.id)) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   SphereTargetMatch? nearest(

@@ -1238,23 +1238,23 @@ internal class SphereReferencePanoramaGenerator {
             ExifInterface.TAG_ORIENTATION,
             ExifInterface.ORIENTATION_NORMAL,
         )
+        val sensorOrientation = session.optInt("sensorOrientation", 90)
+        val isRotated270 = exifOrientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            (exifOrientation == ExifInterface.ORIENTATION_NORMAL && sensorOrientation == 270)
         val rotated = imageWidth < imageHeight && referenceWidth > referenceHeight
         if (rotated) {
             val oldFx = fx
             val oldCx = cx
-            when (exifOrientation) {
-                ExifInterface.ORIENTATION_ROTATE_270 -> {
-                    fx = fy
-                    fy = oldFx
-                    cx = cy
-                    cy = referenceWidth - 1.0 - oldCx
-                }
-                else -> {
-                    fx = fy
-                    fy = oldFx
-                    cx = referenceHeight - 1.0 - cy
-                    cy = oldCx
-                }
+            if (isRotated270) {
+                fx = fy
+                fy = oldFx
+                cx = cy
+                cy = referenceWidth - 1.0 - oldCx
+            } else {
+                fx = fy
+                fy = oldFx
+                cx = referenceHeight - 1.0 - cy
+                cy = oldCx
             }
             val oldWidth = referenceWidth
             referenceWidth = referenceHeight
@@ -1296,15 +1296,12 @@ internal class SphereReferencePanoramaGenerator {
         if (rotated) {
             val oldP1 = p1
             val oldP2 = p2
-            when (exifOrientation) {
-                ExifInterface.ORIENTATION_ROTATE_270 -> {
-                    p1 = -oldP2
-                    p2 = oldP1
-                }
-                else -> {
-                    p1 = oldP2
-                    p2 = -oldP1
-                }
+            if (isRotated270) {
+                p1 = -oldP2
+                p2 = oldP1
+            } else {
+                p1 = oldP2
+                p2 = -oldP1
             }
         }
         return K(fx * scaleX, fy * scaleY, cx * scaleX, cy * scaleY, k1, k2, k3, p1, p2)

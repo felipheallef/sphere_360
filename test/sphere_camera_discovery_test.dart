@@ -104,4 +104,78 @@ void main() {
       expect(calls, 1);
     },
   );
+
+  test(
+    'classifica ultrawide Android OEM em paisagem (>100° HFOV) e iOS AVFoundation',
+    () async {
+      final androidOemService = SphereCameraDiscoveryService(
+        cameraList: () async => [primaryCamera()],
+        additionalCameraList: () async => [
+          // Samsung / Motorola 0.5x reporta FOV bruto em paisagem (~112° x 84°)
+          candidate(
+            id: '2',
+            back: true,
+            jpeg: '4000x3000',
+            horizontalFov: 112,
+            verticalFov: 84,
+          ),
+          // Principal 1.0x em paisagem (~75° x 58°) não deve ser duplicada como ultrawide
+          candidate(
+            id: '5',
+            back: true,
+            jpeg: '4000x3000',
+            horizontalFov: 75,
+            verticalFov: 58,
+          ),
+        ],
+      );
+
+      final androidOptions = await androidOemService.discover();
+      expect(
+        androidOptions.map((option) => option.label),
+        ['Principal', 'Ultrawide'],
+      );
+      expect(androidOptions.last.id, '2');
+      expect(androidOptions.last.backend, SphereCameraBackendKind.camera2);
+
+      // iOS AVFoundation: descobre ultrawide usando backend cameraX
+      final iosService = SphereCameraDiscoveryService(
+        cameraList: () async => [
+          const CameraDescription(
+            name: 'com.apple.avfoundation.avcapturedevice.built-in_video:0',
+            lensDirection: CameraLensDirection.back,
+            sensorOrientation: 90,
+          ),
+        ],
+        additionalCameraList: () async => [
+          {
+            'id': 'com.apple.avfoundation.avcapturedevice.built-in_video:5',
+            'status': 'CHARACTERISTICS_AVAILABLE',
+            'isBackCamera': true,
+            'deviceType': 'ultra_wide',
+            'backend': 'cameraX',
+            'horizontalFov': 108.0,
+            'verticalFov': 81.0,
+            'focalLengthsMm': const <double>[],
+            'jpegSizes': const ['4032x3024'],
+          },
+        ],
+      );
+
+      final iosOptions = await iosService.discover();
+      expect(iosOptions.map((option) => option.label), ['Principal', 'Ultrawide']);
+      expect(iosOptions.last.backend, SphereCameraBackendKind.cameraX);
+    },
+  );
+
+  test('dispositivo sem lente 0.5x retorna somente Principal (fallback 1.0x)', () async {
+    final service = SphereCameraDiscoveryService(
+      cameraList: () async => [primaryCamera()],
+      additionalCameraList: () async => const [],
+    );
+
+    final options = await service.discover();
+    expect(options, hasLength(1));
+    expect(options.single.label, 'Principal');
+  });
 }

@@ -9,11 +9,32 @@ class SphereCaptureStabilityConfig {
     this.angularToleranceDegrees = 5,
     this.maximumAngularSpeedDegreesPerSecond = 8,
     this.requiredStableDuration = const Duration(milliseconds: 180),
+    this.maxRollDeviationDegrees = 10.0,
+    this.initialCaptureMaxRollDegrees = 15.0,
+  });
+
+  /// Perfil focado em acessibilidade: janela de contagem regressiva legível de
+  /// 2,0 s sobre o alvo laranja, tolerância suave a pequenos tremores manuais e
+  /// validação de inclinação lateral (±10° em relação à 1ª foto).
+  const SphereCaptureStabilityConfig.accessible({
+    this.angularToleranceDegrees = 5.5,
+    this.maximumAngularSpeedDegreesPerSecond = 10,
+    this.requiredStableDuration = const Duration(milliseconds: 2000),
+    this.maxRollDeviationDegrees = 10.0,
+    this.initialCaptureMaxRollDegrees = 15.0,
   });
 
   final double angularToleranceDegrees;
   final double maximumAngularSpeedDegreesPerSecond;
   final Duration requiredStableDuration;
+
+  /// Margem segura de inclinação lateral (roll) permitida em relação ao ângulo
+  /// da primeira fotografia capturada sem gerar distorção relevante.
+  final double maxRollDeviationDegrees;
+
+  /// Margem inicial em relação à vertical (0°) antes de travar a referência na
+  /// primeira foto.
+  final double initialCaptureMaxRollDegrees;
 }
 
 /// Funções puras para a decisão de disparo, facilitando testes sem sensores.

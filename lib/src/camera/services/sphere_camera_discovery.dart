@@ -1,5 +1,7 @@
 // ignore_for_file: prefer_initializing_formals
 
+import 'dart:math' as math;
+
 import 'package:camera/camera.dart';
 import 'package:flutter/services.dart';
 
@@ -122,7 +124,7 @@ class SphereCameraDiscoveryService {
           label: candidate.classification == _LensClass.ultrawide
               ? 'Ultrawide'
               : 'Principal',
-          backend: SphereCameraBackendKind.camera2,
+          backend: candidate.preferredBackend,
         ),
       );
     }
@@ -143,6 +145,8 @@ class _CameraCandidate {
     required this.sensorHeight,
     required this.horizontalFov,
     required this.verticalFov,
+    this.deviceType,
+    this.preferredBackend = SphereCameraBackendKind.camera2,
   });
 
   final String id;
@@ -153,29 +157,48 @@ class _CameraCandidate {
   final double sensorHeight;
   final double horizontalFov;
   final double verticalFov;
+  final String? deviceType;
+  final SphereCameraBackendKind preferredBackend;
 
-  bool get isUsableBackCamera =>
-      isBackCamera &&
-      jpegArea >= 4 * 1000 * 1000 &&
-      focalLength > 0 &&
-      sensorWidth > 0 &&
-      sensorHeight > 0 &&
-      horizontalFov > 0 &&
-      verticalFov > 0;
+  bool get isUsableBackCamera {
+    if (!isBackCamera || horizontalFov <= 0 || verticalFov <= 0) return false;
+    // Câmeras iOS (AVFoundation) podem não expor dimensões físicas do sensor
+    // em mm nem focalLength, mas identificam o deviceType e FOV diretamente.
+    if (preferredBackend == SphereCameraBackendKind.cameraX) {
+      return true;
+    }
+    return jpegArea >= 4 * 1000 * 1000 &&
+        focalLength > 0 &&
+        sensorWidth > 0 &&
+        sensorHeight > 0;
+  }
 
   _LensClass? get classification {
-    final sensorArea = sensorWidth * sensorHeight;
-    if (horizontalFov >= 70 &&
-        horizontalFov <= 100 &&
-        verticalFov >= 70 &&
-        verticalFov <= 125) {
+    final normalizedType = (deviceType ?? '').toLowerCase();
+    if (normalizedType == 'ultra_wide' || normalizedType == 'ultrawide') {
       return _LensClass.ultrawide;
     }
-    if (horizontalFov >= 45 &&
-        horizontalFov < 70 &&
-        verticalFov >= 45 &&
-        verticalFov <= 100 &&
-        sensorArea > 0) {
+    if (normalizedType == 'wide' || normalizedType == 'principal') {
+      return _LensClass.principal;
+    }
+
+    // Normaliza o par (HFOV, VFOV) para (menor eixo, maior eixo), garantindo
+    // classificação consistente independentemente de o sensor reportar FOV em
+    // paisagem (Android Motorola/Samsung: 112°x84° na 0.5x; 75°x58° na 1.0x)
+    // ou já transposto em retrato (79°x95° na 0.5x; 56°x71° na 1.0x).
+    final shortFov = math.min(horizontalFov, verticalFov);
+    final longFov = math.max(horizontalFov, verticalFov);
+    if (shortFov >= 68 && shortFov <= 115 && longFov >= 80 && longFov <= 145) {
+      return _LensClass.ultrawide;
+    }
+    final hasSensorArea =
+        preferredBackend == SphereCameraBackendKind.cameraX ||
+        (sensorWidth * sensorHeight) > 0;
+    if (shortFov >= 40 &&
+        shortFov < 68 &&
+        longFov >= 45 &&
+        longFov <= 95 &&
+        hasSensorArea) {
       return _LensClass.principal;
     }
     return null;
@@ -186,9 +209,9 @@ class _CameraCandidate {
       return null;
     }
     final id = raw['id']?.toString();
-    final focalLengths = raw['focalLengthsMm'];
-    final sizes = raw['jpegSizes'];
-    if (id == null || focalLengths is! List || sizes is! List) return null;
+    final focalLengths = raw['focalLengthsMm'] as List? ?? const [];
+    final sizes = raw['jpegSizes'] as List? ?? const [];
+    if (id == null) return null;
 
     var jpegArea = 0;
     for (final size in sizes) {
@@ -198,6 +221,11 @@ class _CameraCandidate {
       final height = int.tryParse(parts[1]) ?? 0;
       jpegArea = jpegArea > width * height ? jpegArea : width * height;
     }
+
+    final backendName = raw['backend']?.toString().toLowerCase();
+    final preferredBackend = backendName == 'camerax'
+        ? SphereCameraBackendKind.cameraX
+        : SphereCameraBackendKind.camera2;
 
     final candidate = _CameraCandidate(
       id: id,
@@ -210,6 +238,8 @@ class _CameraCandidate {
       sensorHeight: (raw['sensorHeightMm'] as num?)?.toDouble() ?? 0,
       horizontalFov: (raw['horizontalFov'] as num?)?.toDouble() ?? 0,
       verticalFov: (raw['verticalFov'] as num?)?.toDouble() ?? 0,
+      deviceType: raw['deviceType']?.toString(),
+      preferredBackend: preferredBackend,
     );
     return candidate.classification == null ? null : candidate;
   }
