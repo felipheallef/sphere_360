@@ -34,6 +34,7 @@ class SyntheticSession {
     Directory directory, {
     int photos = 12,
     double sensorErrorDegrees = 1.5,
+    double headingDriftDegrees = 0,
     bool storedSideways = false,
     int width = 480,
     int height = 640,
@@ -49,9 +50,10 @@ class SyntheticSession {
       final rotation = cameraRotation(i * 360 / photos);
       double axis() => random.nextDouble() * 2 - 1;
       // Frame 0 anchors the refinement, so its error cannot be observed.
+      final drifted = cameraRotation(i * (360 - headingDriftDegrees) / photos);
       final measured = i == 0
           ? rotation
-          : rotation *
+          : drifted *
                 SphereRotation.axisAngle(
                   SphereVector(axis(), axis(), axis()),
                   sensorErrorDegrees * math.pi / 180,

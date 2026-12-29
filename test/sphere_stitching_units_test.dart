@@ -232,32 +232,90 @@ void main() {
 
     test('only compares photos that overlap', () {
       final frames = [for (var i = 0; i < 8; i++) frame(i * 45)];
-      expect(SpherePoseRefiner.overlappingPairs(frames), [
-        (0, 1),
-        (0, 7),
-        for (var i = 1; i < 7; i++) (i, i + 1),
-      ]);
+      expect(
+        SpherePoseRefiner.overlappingPairs(frames, [
+          for (final frame in frames) frame.rotation,
+        ]),
+        [(0, 1), (0, 7), for (var i = 1; i < 7; i++) (i, i + 1)],
+      );
     });
 
-    test('aligns neighboring photos to a fraction of the sensor error', () {
-      final directory = Directory.systemTemp.createTempSync('refiner');
-      addTearDown(() => directory.deleteSync(recursive: true));
-      final session = SyntheticSession.create(directory);
-      final frames = [
-        for (final (i, rotation) in session.sensor.indexed)
-          _syntheticFrame('${directory.path}/photo_$i.jpg', rotation),
-      ];
-      final result = const SpherePoseRefiner().refine(
-        frames,
-        requestedMode: 'VISUAL_REFINEMENT',
-      );
-      expect(result.succeeded, isTrue);
-      expect(result.focalScale, closeTo(1, .005));
-      expect(result.report['pairs_accepted'], 12);
-      // The whole panorama may still be tilted: the core levels the horizon
-      // to the average of the sensors.
-      expect(session.meanPairErrorDegrees(session.sensor), greaterThan(1.5));
-      expect(session.meanPairErrorDegrees(result.rotations), lessThan(.05));
+    // Motorola edge 60 pro: each turn of the gyroscope falls 25° short.
+    for (final drift in [.0, 25.0]) {
+      test('aligns neighboring photos (heading drift: $drift°)', () {
+        final directory = Directory.systemTemp.createTempSync('refiner');
+        addTearDown(() => directory.deleteSync(recursive: true));
+        final session = SyntheticSession.create(
+          directory,
+          headingDriftDegrees: drift,
+        );
+        final frames = [
+          for (final (i, rotation) in session.sensor.indexed)
+            _syntheticFrame('${directory.path}/photo_$i.jpg', rotation),
+        ];
+        final result = const SpherePoseRefiner().refine(
+          frames,
+          requestedMode: 'VISUAL_REFINEMENT',
+        );
+        expect(result.succeeded, isTrue);
+        expect(result.focalScale, closeTo(1, .005));
+        expect(result.report['pairs_accepted'], 12);
+        // The whole panorama may still be tilted: the core levels the horizon
+        // to the average of the sensors.
+        expect(session.meanPairErrorDegrees(session.sensor), greaterThan(1.5));
+        expect(session.meanPairErrorDegrees(result.rotations), lessThan(.05));
+      });
+    }
+
+    test('ignores a pair that contradicts the others', () {
+      final random = math.Random(3);
+      final truth = [for (var i = 0; i < 3; i++) cameraRotation(i * 15)];
+      final positions = [for (final _ in truth) <double>[]];
+      final descriptors = [for (final _ in truth) <int>[]];
+      void share(int from, int to, int count, {double wrongTurn = 0}) {
+        final turn = SphereRotation.axisAngle(
+          const SphereVector(0, 0, 1),
+          wrongTurn * math.pi / 180,
+        );
+        for (var added = 0; added < count;) {
+          final world = cameraRotation(
+            (from + to) * 7.5 + random.nextDouble() * 30 - 15,
+            random.nextDouble() * 50 - 25,
+          ).rotate(const SphereVector(0, 0, -1));
+          final a = truth[from].conjugate.rotate(world);
+          final b = truth[to].conjugate.rotate(turn.rotate(world));
+          if (!lens.sees(a) || !lens.sees(b)) continue;
+          final descriptor = [for (var i = 0; i < 32; i++) random.nextInt(256)];
+          for (final (frame, ray) in [(from, a), (to, b)]) {
+            positions[frame].addAll([
+              lens.cx - lens.fx * ray.x / ray.z,
+              lens.cy + lens.fy * ray.y / ray.z,
+            ]);
+            descriptors[frame].addAll(descriptor);
+          }
+          added++;
+        }
+      }
+
+      share(0, 1, 60);
+      share(1, 2, 60);
+      share(0, 2, 15, wrongTurn: 10);
+      final result = const SpherePoseRefiner().refine([
+        for (final (i, rotation) in truth.indexed)
+          SphereRefinerFrame(
+            // The sensor is off by a degree, so there is something to refine.
+            rotation: i == 1 ? cameraRotation(16) : rotation,
+            lens: lens,
+            features: SphereFeatures(
+              Float32List.fromList(positions[i]),
+              Uint8List.fromList(descriptors[i]),
+            ),
+          ),
+      ], requestedMode: 'VISUAL_REFINEMENT');
+      expect(result.report['pairs_accepted'], 2);
+      final relative = result.rotations[2].conjugate * result.rotations[0];
+      final error = relative.angleTo(truth[2].conjugate * truth[0]);
+      expect(error * 180 / math.pi, lessThan(.05));
     });
 
     test('falls back to the sensor without usable features', () {

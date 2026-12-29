@@ -254,26 +254,37 @@ external int sphere_image_height(ffi.Pointer<SphereImage> image);
 @ffi.Native<ffi.Int32 Function(ffi.Pointer<SphereImage>)>()
 external int sphere_image_width(ffi.Pointer<SphereImage> image);
 
-/// Brute-force Hamming descriptor matcher with Lowe's ratio test (256-bit POPCNT).
+/// Mutual best descriptor matches between features whose world directions
+/// (`dir_*_xyz`, Z up) are at most `max_elevation_deg` apart in elevation and
+/// `max_azimuth_deg` apart along the horizontal circle. The ratio test ignores
+/// other detections of the best match itself.
 /// `out_idx_a` and `out_idx_b` must have capacity >= count_a.
 /// Returns the number of accepted matches.
 @ffi.Native<
   ffi.Int32 Function(
     ffi.Int32,
     ffi.Pointer<ffi.Uint8>,
+    ffi.Pointer<ffi.Double>,
     ffi.Int32,
     ffi.Pointer<ffi.Uint8>,
+    ffi.Pointer<ffi.Double>,
+    ffi.Double,
+    ffi.Double,
     ffi.Float,
     ffi.Int32,
     ffi.Pointer<ffi.Int32>,
     ffi.Pointer<ffi.Int32>,
   )
 >()
-external int sphere_match_descriptors(
+external int sphere_match_in_window(
   int count_a,
   ffi.Pointer<ffi.Uint8> desc_a_32b,
+  ffi.Pointer<ffi.Double> dir_a_xyz,
   int count_b,
   ffi.Pointer<ffi.Uint8> desc_b_32b,
+  ffi.Pointer<ffi.Double> dir_b_xyz,
+  double max_elevation_deg,
+  double max_azimuth_deg,
   double ratio_test,
   int max_hamming,
   ffi.Pointer<ffi.Int32> out_idx_a,

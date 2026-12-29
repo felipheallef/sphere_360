@@ -291,7 +291,25 @@ static void testFeaturesAndSeamFlow() {
     assert(nA >= 40 && nB >= 40);
 
     std::vector<int32_t> mA(nA), mB(nA);
-    int nMatch = sphere_match_descriptors(nA, dA.data(), nB, dB.data(), 0.80f, 64, mA.data(), mB.data());
+    // The shift is 1.8 degrees of azimuth and 1.2 degrees of elevation.
+    auto directions = [](const std::vector<float>& xy, int count) {
+        std::vector<double> out;
+        for (int i = 0; i < count; ++i) {
+            double az = xy[i * 2] * 0.3 * kPi / 180.0, el = xy[i * 2 + 1] * 0.3 * kPi / 180.0;
+            out.insert(out.end(), {std::cos(el) * std::cos(az), std::cos(el) * std::sin(az), std::sin(el)});
+        }
+        return out;
+    };
+    const auto dirA = directions(xyA, nA), dirB = directions(xyB, nB);
+    auto match = [&](double elevation, double azimuth) {
+        return sphere_match_in_window(nA, dA.data(), dirA.data(), nB, dB.data(), dirB.data(),
+                                      elevation, azimuth, 0.80f, 64, mA.data(), mB.data());
+    };
+    // Nothing outside the window is returned, however similar it looks.
+    for (int i = 0, n = match(0.5, 3.0); i < n; ++i) {
+        assert(std::abs(xyB[mB[i] * 2 + 1] - xyA[mA[i] * 2 + 1]) * 0.3 < 0.51);
+    }
+    int nMatch = match(3.0, 3.0);
     assert(nMatch >= 20);
     int correct = 0;
     for (int i = 0; i < nMatch; ++i) {

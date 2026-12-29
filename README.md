@@ -125,7 +125,7 @@ O núcleo fica em [`src/`](src/) e é o mesmo em todas as plataformas. O [*build
 
 | Estágio | Função C (`sphere_core.h`) | Algoritmo / Referência | Benefício |
 | :--- | :--- | :--- | :--- |
-| **1. Features & Matching** | `sphere_extract_features`, `sphere_match_descriptors` | FAST-9 + Harris + rBRIEF (256-bit) com *8×8 Spatial Grid Bucketing* e Hamming/Lowe POPCNT | Substitui OpenCV AKAZE/ORB (~15–55 MB → ~400 KB) e ativa refinamento visual no iOS. |
+| **1. Features & Matching** | `sphere_extract_features`, `sphere_match_in_window` | FAST-9 + Harris + rBRIEF (256-bit) com *8×8 Spatial Grid Bucketing* e Hamming/Lowe POPCNT, restrito à mesma elevação (gravidade) | Substitui OpenCV AKAZE/ORB (~15–55 MB → ~400 KB) e ativa refinamento visual no iOS. |
 | **2. Estimação Robusta SO(3)** | `sphere_ransac_2pt_rotation` | 2-Point TRIAD RANSAC com pré-filtro angular + refinamento exato 4×4 Jacobi Horn/Davenport | Elimina *outliers* em pares sobrepostos em poucos milissegundos. |
 | **3. Bundle Adjustment Conjunto** | `sphere_bundle_adjust_joint` | Levenberg-Marquardt + Huber loss + Cholesky exato + prior gravitacional anisotrópico + escala focal `f' = f·exp(s)` + *horizon leveling* | Fecha o loop 360° sem degraus e nivela o horizonte globalmente. |
 | **4. Distorção de Lente** | `sphere_distort_point`, `sphere_undistort_point` | Modelo radial/tangencial **Brown-Conrady** (`k1, k2, k3, p1, p2`) | Corrige curvatura residual em lentes *ultra-wide* no BA e na composição 4K. |

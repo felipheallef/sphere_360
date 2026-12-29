@@ -821,48 +821,88 @@ int32_t sphere_extract_features(
     return static_cast<int32_t>(selected.size());
 }
 
-int32_t sphere_match_descriptors(
+int32_t sphere_match_in_window(
     int32_t count_a,
     const uint8_t* desc_a_32b,
+    const double* dir_a_xyz,
     int32_t count_b,
     const uint8_t* desc_b_32b,
+    const double* dir_b_xyz,
+    double max_elevation_deg,
+    double max_azimuth_deg,
     float ratio_test,
     int32_t max_hamming,
     int32_t* out_idx_a,
     int32_t* out_idx_b) {
-    if (count_a <= 0 || count_b < 2 || !desc_a_32b || !desc_b_32b || !out_idx_a || !out_idx_b) {
+    if (count_a <= 0 || count_b <= 0 || !desc_a_32b || !dir_a_xyz || !desc_b_32b || !dir_b_xyz ||
+        !out_idx_a || !out_idx_b) {
         return 0;
     }
-    std::vector<uint64_t> a64(static_cast<size_t>(count_a) * 4);
-    std::vector<uint64_t> b64(static_cast<size_t>(count_b) * 4);
-    std::memcpy(a64.data(), desc_a_32b, static_cast<size_t>(count_a) * 32);
-    std::memcpy(b64.data(), desc_b_32b, static_cast<size_t>(count_b) * 32);
+    struct Feature {
+        uint64_t desc[4];
+        Vec3 dir;
+        double elevation, azimuth, horizontal;
+    };
+    const auto load = [](int32_t count, const uint8_t* desc, const double* dirs) {
+        std::vector<Feature> out(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i) {
+            Feature& f = out[i];
+            std::memcpy(f.desc, desc + static_cast<size_t>(i) * 32, 32);
+            f.dir = Vec3{dirs[i * 3], dirs[i * 3 + 1], dirs[i * 3 + 2]}.normalized();
+            f.elevation = std::asin(std::clamp(f.dir.z, -1.0, 1.0));
+            f.azimuth = std::atan2(f.dir.y, f.dir.x);
+            f.horizontal = std::cos(f.elevation);
+        }
+        return out;
+    };
+    const auto a = load(count_a, desc_a_32b, dir_a_xyz);
+    const auto b = load(count_b, desc_b_32b, dir_b_xyz);
+    const double maxElevation = max_elevation_deg * kPi / 180.0;
+    const double maxAzimuth = max_azimuth_deg * kPi / 180.0;
+    const double samePoint = std::cos(0.5 * kPi / 180.0);
+    constexpr int kNone = 257;
 
-    int32_t outCount = 0;
+    std::vector<int> distances(static_cast<size_t>(count_b));
+    std::vector<int> bestForB(static_cast<size_t>(count_b), kNone);
+    std::vector<int32_t> ownerOfB(static_cast<size_t>(count_b), -1);
+    std::vector<int32_t> choice(static_cast<size_t>(count_a), -1);
     for (int32_t i = 0; i < count_a; ++i) {
-        const uint64_t* da = &a64[static_cast<size_t>(i) * 4];
-        int bestDist = 257, secondDist = 257;
+        int best = kNone;
         int32_t bestJ = -1;
         for (int32_t j = 0; j < count_b; ++j) {
-            const uint64_t* db = &b64[static_cast<size_t>(j) * 4];
-            int d = popcount64(da[0] ^ db[0]) + popcount64(da[1] ^ db[1]) +
-                    popcount64(da[2] ^ db[2]) + popcount64(da[3] ^ db[3]);
-            if (d < bestDist) {
-                secondDist = bestDist;
-                bestDist = d;
+            distances[j] = kNone;
+            if (std::abs(a[i].elevation - b[j].elevation) > maxElevation) continue;
+            const double turn = std::remainder(a[i].azimuth - b[j].azimuth, 2.0 * kPi);
+            if (std::abs(turn) * a[i].horizontal > maxAzimuth) continue;
+            const uint64_t* da = a[i].desc;
+            const uint64_t* db = b[j].desc;
+            const int d = popcount64(da[0] ^ db[0]) + popcount64(da[1] ^ db[1]) +
+                popcount64(da[2] ^ db[2]) + popcount64(da[3] ^ db[3]);
+            distances[j] = d;
+            if (d < best) {
+                best = d;
                 bestJ = j;
-            } else if (d < secondDist) {
-                secondDist = d;
+            }
+            if (d < bestForB[j]) {
+                bestForB[j] = d;
+                ownerOfB[j] = i;
             }
         }
-        if (bestJ >= 0 && bestDist <= max_hamming &&
-            static_cast<float>(bestDist) < ratio_test * static_cast<float>(secondDist)) {
-            out_idx_a[outCount] = i;
-            out_idx_b[outCount] = bestJ;
-            outCount++;
+        if (bestJ < 0 || best > max_hamming) continue;
+        int second = kNone;
+        for (int32_t j = 0; j < count_b; ++j) {
+            if (distances[j] < second && b[j].dir.dot(b[bestJ].dir) < samePoint) second = distances[j];
         }
+        if (static_cast<float>(best) < ratio_test * static_cast<float>(second)) choice[i] = bestJ;
     }
-    return outCount;
+    int32_t count = 0;
+    for (int32_t i = 0; i < count_a; ++i) {
+        if (choice[i] < 0 || ownerOfB[choice[i]] != i) continue;
+        out_idx_a[count] = i;
+        out_idx_b[count] = choice[i];
+        ++count;
+    }
+    return count;
 }
 
 int32_t sphere_estimate_seam_flow(

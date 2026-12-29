@@ -75,17 +75,29 @@ class SphereFeatures {
 
   int get count => positions.length ~/ 2;
 
-  /// Index pairs (this, other) passing Lowe's ratio test.
-  List<(int, int)> match(SphereFeatures other, {required double ratio}) {
-    if (count == 0 || other.count < 2) return const [];
+  /// Index pairs (this, other) of mutual best matches that pass Lowe's ratio
+  /// test, among features whose world directions are close enough.
+  List<(int, int)> match(
+    SphereFeatures other, {
+    required List<SphereVector> directions,
+    required List<SphereVector> otherDirections,
+    required double maxElevationDegrees,
+    required double maxAzimuthDegrees,
+    required double ratio,
+  }) {
+    if (count == 0 || other.count == 0) return const [];
     return using((arena) {
       final first = arena<Int32>(count);
       final second = arena<Int32>(count);
-      final matches = native.sphere_match_descriptors(
+      final matches = native.sphere_match_in_window(
         count,
         arena.copyBytes(descriptors),
+        arena.copyVectors(directions),
         other.count,
         arena.copyBytes(other.descriptors),
+        arena.copyVectors(otherDirections),
+        maxElevationDegrees,
+        maxAzimuthDegrees,
         ratio,
         64,
         first,

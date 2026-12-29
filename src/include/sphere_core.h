@@ -181,15 +181,22 @@ SPHERE_API int32_t sphere_extract_features(
     uint8_t* out_desc_32b);
 
 /**
- * Brute-force Hamming descriptor matcher with Lowe's ratio test (256-bit POPCNT).
+ * Mutual best descriptor matches between features whose world directions
+ * (`dir_*_xyz`, Z up) are at most `max_elevation_deg` apart in elevation and
+ * `max_azimuth_deg` apart along the horizontal circle. The ratio test ignores
+ * other detections of the best match itself.
  * `out_idx_a` and `out_idx_b` must have capacity >= count_a.
  * Returns the number of accepted matches.
  */
-SPHERE_API int32_t sphere_match_descriptors(
+SPHERE_API int32_t sphere_match_in_window(
     int32_t count_a,
     const uint8_t* desc_a_32b,
+    const double* dir_a_xyz,
     int32_t count_b,
     const uint8_t* desc_b_32b,
+    const double* dir_b_xyz,
+    double max_elevation_deg,
+    double max_azimuth_deg,
     float ratio_test,
     int32_t max_hamming,
     int32_t* out_idx_a,
