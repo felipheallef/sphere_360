@@ -1,4 +1,5 @@
-#include "include/sphere_core.h"
+#include "sphere_core.h"
+#include "sphere_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -471,6 +472,8 @@ const char* sphere_core_version(void) {
 // 4. Multi-scale FAST-9 + Harris + rBRIEF (Rublee et al., ICCV 2011)
 // ============================================================================
 
+}  // extern "C"
+
 namespace {
 
 struct BriefPair {
@@ -675,6 +678,8 @@ std::vector<float> smoothFlowField(const std::vector<float>& src, int w, int h, 
 }
 
 }  // namespace
+
+extern "C" {
 
 int32_t sphere_extract_features(
     const uint8_t* gray,
@@ -1938,3 +1943,14 @@ void sphere_bundle_adjust_joint(
 }
 
 }  // extern "C"
+
+namespace sphere {
+
+std::vector<float> smoothSpherical(const std::vector<float>& field, int width, int height) {
+    const int halfW = std::max(2, width / 2);
+    const int halfH = std::max(2, height / 2);
+    return upsampleSpherical(
+        downsampleSpherical(field, width, height, halfW, halfH), halfW, halfH, width, height);
+}
+
+}  // namespace sphere

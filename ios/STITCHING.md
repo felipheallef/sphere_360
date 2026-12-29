@@ -1,5 +1,7 @@
 # iOS stitching: implementation and Android audit
 
+> **Historical.** The Kotlin and Swift stitchers described here no longer exist. Both platforms now use the shared C++ in `src/`, orchestrated from `lib/src/capture/stitching/`.
+
 ## Executed Android flow
 
 `Sphere360Plugin.generatePanorama` calls `SpherePanoramaGenerator.generate` on a single-thread executor. The generator resolves a composition string and pose-refinement mode, then calls `SphereReferencePanoramaGenerator.generate`. The resolution's `executed` strategy is not passed through: only its requested string is recorded. `SphereSeamComposer` is not called by this flow.

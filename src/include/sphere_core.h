@@ -3,6 +3,16 @@
 
 #include <stdint.h>
 
+/**
+ * C API used from Dart. After changing this file, regenerate the bindings with
+ * `dart run tool/ffigen.dart`.
+ */
+#if defined(_WIN32)
+#define SPHERE_API __declspec(dllexport)
+#else
+#define SPHERE_API __attribute__((visibility("default")))
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -21,7 +31,7 @@ typedef struct SphereMultiBandHandle SphereMultiBandHandle;
  * All frame arrays are flattened as [frame * (width * height) + y * width + x].
  * `labels` (size width * height) is modified in-place.
  */
-void sphere_graph_cut_seams(
+SPHERE_API void sphere_graph_cut_seams(
     int32_t num_frames,
     int32_t width,
     int32_t height,
@@ -37,7 +47,7 @@ void sphere_graph_cut_seams(
  *   V(r) = 1 + c1 * r^2 + c2 * r^4
  * Returns 1 if non-neutral vignette was estimated, 0 if neutral fallback.
  */
-int32_t sphere_estimate_vignette(
+SPHERE_API int32_t sphere_estimate_vignette(
     int32_t num_samples,
     const double* log_ratio_corrected,
     const double* r2_first,
@@ -46,10 +56,10 @@ int32_t sphere_estimate_vignette(
     double* out_c2);
 
 /** Creates a streaming Multi-Band blender handle for low-res equirectangular blending. */
-SphereMultiBandHandle* sphere_mb_create(int32_t width, int32_t height, int32_t levels);
+SPHERE_API SphereMultiBandHandle* sphere_mb_create(int32_t width, int32_t height, int32_t levels);
 
 /** Feeds one projected frame (linear RGB [0,1], valid mask 0/1, seam weight [0,1]). */
-void sphere_mb_feed(
+SPHERE_API void sphere_mb_feed(
     SphereMultiBandHandle* handle,
     const float* lin_r,
     const float* lin_g,
@@ -58,21 +68,21 @@ void sphere_mb_feed(
     const float* seam_weight);
 
 /** Reconstructs the blended linear RGB equirectangular image into out_r, out_g, out_b. */
-void sphere_mb_blend(
+SPHERE_API void sphere_mb_blend(
     SphereMultiBandHandle* handle,
     float* out_r,
     float* out_g,
     float* out_b);
 
 /** Releases all memory owned by the Multi-Band handle. */
-void sphere_mb_destroy(SphereMultiBandHandle* handle);
+SPHERE_API void sphere_mb_destroy(SphereMultiBandHandle* handle);
 
 /**
  * Gnomonic planar tangent disk (192x192) harmonic diffusion (SOR) in linear space
  * for uncovered nadir pixels only. Modifies `pixels_argb` and `covered` in-place.
  * Returns the number of patched pixels.
  */
-int32_t sphere_patch_nadir(
+SPHERE_API int32_t sphere_patch_nadir(
     uint32_t* pixels_argb,
     uint8_t* covered,
     int32_t width,
@@ -83,7 +93,7 @@ int32_t sphere_patch_nadir(
  * Fills isolated uncovered micro-triangles above the nadir (y < 0.85 * height).
  * Returns the number of filled pixels.
  */
-int32_t sphere_fill_micro_holes(
+SPHERE_API int32_t sphere_fill_micro_holes(
     uint32_t* pixels_argb,
     uint8_t* covered,
     int32_t width,
@@ -98,7 +108,7 @@ int32_t sphere_fill_micro_holes(
  * `out_inlier_mask` (size num_pairs, optional) receives 1 for inliers, 0 otherwise.
  * Returns the number of inliers, or 0 on failure.
  */
-int32_t sphere_ransac_2pt_rotation(
+SPHERE_API int32_t sphere_ransac_2pt_rotation(
     int32_t num_pairs,
     const double* from_xyz,
     const double* to_xyz,
@@ -120,7 +130,7 @@ int32_t sphere_ransac_2pt_rotation(
  * `out_quats_wxyz`: [num_frames * 4].
  * `out_focal_scale`: scalar focal multiplier (1.0 if optimize_focal == 0).
  */
-void sphere_bundle_adjust_joint(
+SPHERE_API void sphere_bundle_adjust_joint(
     int32_t num_frames,
     const double* original_quats_wxyz,
     const double* initial_quats_wxyz,
@@ -138,7 +148,7 @@ void sphere_bundle_adjust_joint(
  * Forward Brown-Conrady radial/tangential distortion (Brown 1966; Zhang 2000):
  * maps undistorted normalized camera coordinates (xu, yu) -> distorted (xd, yd).
  */
-void sphere_distort_point(
+SPHERE_API void sphere_distort_point(
     double xu, double yu,
     double k1, double k2, double k3, double p1, double p2,
     double* out_xd, double* out_yd);
@@ -147,7 +157,7 @@ void sphere_distort_point(
  * Inverse Brown-Conrady undistortion via fixed-point iteration:
  * maps distorted normalized camera coordinates (xd, yd) -> undistorted (xu, yu).
  */
-void sphere_undistort_point(
+SPHERE_API void sphere_undistort_point(
     double xd, double yd,
     double k1, double k2, double k3, double p1, double p2,
     double* out_xu, double* out_yu);
@@ -161,7 +171,7 @@ void sphere_undistort_point(
  * `out_desc_32b`: [max_features * 32] 256-bit binary descriptors.
  * Returns the number of extracted features (<= max_features).
  */
-int32_t sphere_extract_features(
+SPHERE_API int32_t sphere_extract_features(
     const uint8_t* gray,
     int32_t width,
     int32_t height,
@@ -175,7 +185,7 @@ int32_t sphere_extract_features(
  * `out_idx_a` and `out_idx_b` must have capacity >= count_a.
  * Returns the number of accepted matches.
  */
-int32_t sphere_match_descriptors(
+SPHERE_API int32_t sphere_match_descriptors(
     int32_t count_a,
     const uint8_t* desc_a_32b,
     int32_t count_b,
@@ -191,7 +201,7 @@ int32_t sphere_match_descriptors(
  * smoothing. Maps secondary(x + dx, y + dy) ≈ primary(x, y).
  * Returns the number of active flow pixels.
  */
-int32_t sphere_estimate_seam_flow(
+SPHERE_API int32_t sphere_estimate_seam_flow(
     const uint8_t* primary_luma,
     const uint8_t* secondary_luma,
     const uint8_t* in_band,
@@ -203,7 +213,130 @@ int32_t sphere_estimate_seam_flow(
     float* out_mean_mag);
 
 /** Returns a static version identifier for runtime verification of the C++17 core. */
-const char* sphere_core_version(void);
+SPHERE_API const char* sphere_core_version(void);
+
+/* -------------------------------------------------------------------------- */
+/* Photos                                                                     */
+/* -------------------------------------------------------------------------- */
+
+/** Decoded, upright RGB photo. */
+typedef struct SphereImage SphereImage;
+
+/**
+ * Decodes a JPEG and applies its EXIF orientation (1-8). Photos are halved
+ * while their long edge stays at or above `min_long_edge`. Returns NULL if the
+ * data is not a readable JPEG or memory runs out.
+ */
+SPHERE_API SphereImage* sphere_image_decode_jpeg(
+    const uint8_t* data,
+    int32_t length,
+    int32_t exif_orientation,
+    int32_t min_long_edge);
+
+SPHERE_API int32_t sphere_image_width(const SphereImage* image);
+SPHERE_API int32_t sphere_image_height(const SphereImage* image);
+SPHERE_API void sphere_image_free(SphereImage* image);
+
+/**
+ * `sphere_extract_features` on a grayscale copy limited to `long_edge` pixels.
+ * `out_xy` is returned in pixels of `image`.
+ */
+SPHERE_API int32_t sphere_image_extract_features(
+    const SphereImage* image,
+    int32_t long_edge,
+    int32_t max_features,
+    int32_t grid_buckets,
+    float* out_xy,
+    uint8_t* out_desc_32b);
+
+/* -------------------------------------------------------------------------- */
+/* Stitching                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/** Camera-to-world rotation (optical axis -Z), intrinsics and Brown-Conrady. */
+typedef struct SphereCamera {
+    double qw, qx, qy, qz;
+    double fx, fy, cx, cy;
+    double k1, k2, k3, p1, p2;
+} SphereCamera;
+
+typedef struct SphereStitchStats {
+    double vignette_c1;
+    double vignette_c2;
+    /** Photographic coverage in percent, measured before the nadir patch. */
+    double coverage_percent;
+    double nadir_patch_degrees;
+    int32_t seam_flow_active_pixels;
+    int32_t micro_holes_filled;
+    int32_t nadir_patched_pixels;
+} SphereStitchStats;
+
+/**
+ * Equirectangular stitcher. Photos are passed in one at a time so that only one
+ * is ever decoded. Call order:
+ *   create, project (every frame), solve_seams, compose (every frame), blend,
+ *   fill (while needs_fill), finish, encode_jpeg, free.
+ * Functions returning int32_t return 1, or 0 when memory runs out or the call
+ * is out of order.
+ */
+typedef struct SphereStitcher SphereStitcher;
+
+SPHERE_API SphereStitcher* sphere_stitcher_create(
+    int32_t num_frames,
+    int32_t low_width,
+    int32_t low_height,
+    int32_t width,
+    int32_t height);
+
+SPHERE_API void sphere_stitcher_free(SphereStitcher* stitcher);
+
+/** Projects a photo to the low-resolution panorama used to plan the seams. */
+SPHERE_API int32_t sphere_stitcher_project(
+    SphereStitcher* stitcher,
+    int32_t frame,
+    const SphereCamera* camera,
+    const SphereImage* image);
+
+/** Chooses seams, exposure gains, vignette, seam flow and low frequencies. */
+SPHERE_API int32_t sphere_stitcher_solve_seams(
+    SphereStitcher* stitcher,
+    int32_t seam_radius);
+
+/** Green-channel exposure gain of a frame, available after solve_seams. */
+SPHERE_API double sphere_stitcher_exposure_gain(
+    const SphereStitcher* stitcher,
+    int32_t frame);
+
+/** Renders at full resolution the regions owned by a photo. */
+SPHERE_API int32_t sphere_stitcher_compose(
+    SphereStitcher* stitcher,
+    int32_t frame,
+    const SphereImage* image);
+
+/** Feathers the seams, once every photo has been composed. */
+SPHERE_API int32_t sphere_stitcher_blend(SphereStitcher* stitcher);
+
+/** Whether pixels with a seam label are still empty. */
+SPHERE_API int32_t sphere_stitcher_needs_fill(const SphereStitcher* stitcher);
+
+/** Fills empty pixels with any pixel available in this photo. */
+SPHERE_API int32_t sphere_stitcher_fill(
+    SphereStitcher* stitcher,
+    int32_t frame,
+    const SphereImage* image);
+
+/** Applies low-frequency correction and fills micro holes and the nadir. */
+SPHERE_API int32_t sphere_stitcher_finish(
+    SphereStitcher* stitcher,
+    SphereStitchStats* out_stats);
+
+/** Encodes the panorama. Release the result with `sphere_buffer_free`. */
+SPHERE_API uint8_t* sphere_stitcher_encode_jpeg(
+    const SphereStitcher* stitcher,
+    int32_t quality,
+    int32_t* out_length);
+
+SPHERE_API void sphere_buffer_free(uint8_t* buffer);
 
 #ifdef __cplusplus
 }

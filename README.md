@@ -1,17 +1,17 @@
 # Sphere360 — Plugin Flutter de Captura Espacial 360° e Stitching Nativo 4K (C++17 Zero-OpenCV)
 
-Plugin **Flutter** para captura guiada em **360° × 180°** com sensores IMU, preview esférico incremental em GPU, costura (*stitching*) nativa **4K (`4096×2048`)** em **C++17 compartilhado** (Android JNI + iOS SwiftPM/CocoaPods, **sem OpenCV**), visualizador 360° em `FragmentShader` e gerenciamento completo de armazenamento de sessões.
+Plugin **Flutter** para captura guiada em **360° × 180°** com sensores IMU, preview esférico incremental em GPU, costura (*stitching*) nativa **4K (`4096×2048`)** em **C++17 compartilhado** (uma única biblioteca para Android e iOS via *build hook* e `dart:ffi`, **sem OpenCV**), visualizador 360° em `FragmentShader` e gerenciamento completo de armazenamento de sessões.
 
 O plugin também inclui um pipeline modular em **Dart / `Isolate`** (`lib/core/` e `lib/features/`) para captura por grade esférica, costura local/remota 2K (`2048×1024`), extração/reintegração retilínea para backends externos de edição por IA e visualização alternativa via `panorama_viewer`.
 
 ## Destaques da Arquitetura
 
-* **Núcleo Nativo C++17 Zero-OpenCV (`sphere_core`):** 100% de paridade entre **Android (JNI/CMake)** e **iOS (SwiftPM/CocoaPods)** com binário `< 300 KB` (substituindo o AAR OpenCV de ~15–55 MB).
+* **Núcleo Nativo C++17 Zero-OpenCV (`sphere_core`):** o mesmo código em **Android e iOS**, compilado por `hook/build.dart` (`native_toolchain_cmake`) e chamado por bindings `@Native` gerados com `ffigen`, com binário de ~240 KB no iOS e ~400 KB no Android arm64 (substituindo o AAR OpenCV de ~15–55 MB).
 * **Pipeline Fotogramétrico 4K GPano:** extração **FAST-9 + Harris + rBRIEF**, **2-Point TRIAD RANSAC em SO(3)**, **Joint Bundle Adjustment** (LM-Huber + prior gravitacional + escala focal + *horizon leveling*), distorção **Brown-Conrady**, **Graph-Cut α-expansion**, vinheta radial **Goldman IRLS**, **Multi-Band Blending Esférico 5 níveis** com **Normalized Convolution**, **PyrLK Optical Flow** na emenda, preenchimento de micro-buracos e **Nadir Patcher Gnomônico**.
 * **Preview Incremental 2K em Tempo Real:** `SphereIncrementalAtlas` (`2048×1024`) com amostragem bilinear e reuso de `FragmentShader`.
 * **Visualizador 360° GPU Nativo (`SpherePanoramaViewer`):** projeção perspectiva gnomônica via `shaders/sphere_viewer.frag` alinhada ao padrão GPano, suporte a texturas **4K** sem vazamento de VRAM, fallback 2D automático — além de `EquirectangularPanoramaViewer` como alternativa com giroscópio e teto 2K.
 * **Gerenciamento de Armazenamento & Higiene de Disco:** limpeza automática do cache temporário da câmera após persistência em `Isolate`, API de detalhamento por sessão (`getSessionStorageInfo` / `listSessionStorageInfo` / `deleteRawFrames`) e tela reutilizável `SphereStorageManagementScreen`.
-* **Plugin Desacoplado para Produção:** `SphereLogger.configure(...)` sem dependência obrigatória de `talker_flutter`, leitor JPEG SOF próprio (sem `image_size_getter`), canal de progresso unificado (`sphere_360/progress`) em Android e iOS, proteção R8 (`android/consumer-rules.pro`), `PrivacyInfo.xcprivacy` no iOS e `.pubignore`.
+* **Plugin Desacoplado para Produção:** `SphereLogger.configure(...)` sem dependência obrigatória de `talker_flutter`, leitor JPEG SOF próprio (sem `image_size_getter`), progresso do stitching em um `Stream` Dart, `PrivacyInfo.xcprivacy` no iOS e `.pubignore`.
 
 ---
 
@@ -40,7 +40,7 @@ flowchart TD
     E --> F{"Pipeline de Stitching"}
     F -->|Nativo 4K GPano Android/iOS| G["sphere_core C++17 Zero-OpenCV (FAST-9/rBRIEF -> 2pt RANSAC -> Joint BA -> Brown-Conrady -> Graph-Cut -> Vignette -> Multi-Band 5L -> PyrLK -> Nadir Patcher)"]
     F -->|Dart Isolate 2K / Remoto| H["EquirectangularStitchingService (ProcessingIsolate local ou Upload Multipart)"]
-    G --> I["EventChannel sphere_360/progress (Android e iOS)"]
+    G --> I["SpherePanoramaService.progressEvents (Stream Dart)"]
     G --> J["Panorama Equiretangular 4K (4096x2048 GPano XMP)"]
     H --> K["Panorama Equiretangular 2K (2048x1024)"]
     K --> L["RectilinearAiEditService (Opcional: Viewports Retilineos / Cubemap -> Backend Externo -> Blend-Back)"]
@@ -59,40 +59,32 @@ sphere_360/
 │   ├── sphere_panorama.frag                               # Shader do preview incremental durante a captura
 │   └── sphere_viewer.frag                                 # Shader GPU perspectiva gnomônica GPano do visualizador 360°
 ├── ios/
-│   ├── sphere_360.podspec                                 # CocoaPods (C++17 + sphere_core + PrivacyInfo.xcprivacy)
+│   ├── sphere_360.podspec                                 # CocoaPods (plugin Swift + PrivacyInfo.xcprivacy)
 │   └── sphere_360/
-│       ├── Package.swift                                  # SwiftPM (target sphere_core C++17 + sphere_360 + PrivacyInfo)
+│       ├── Package.swift                                  # SwiftPM (plugin Swift + PrivacyInfo.xcprivacy)
 │       └── Sources/
-│           ├── sphere_core/
-│           │   ├── include/sphere_core.h                  # API C compartilhada Android/iOS
-│           │   └── sphere_core.cpp                        # Motor C++17 Zero-OpenCV (Graph-Cut, Multi-Band, BA, FAST/rBRIEF, PyrLK, Nadir)
 │           └── sphere_360/
-│               ├── Sphere360Plugin.swift                  # MethodChannel + EventChannels (orientation, progress)
-│               ├── SpherePanoramaGenerator.swift          # Orquestrador iOS 4K acoplado ao sphere_core
+│               ├── Sphere360Plugin.swift                  # MethodChannel + EventChannel (orientation)
 │               ├── RotationStreamHandler.swift            # CoreMotion quaternion stream
 │               └── PrivacyInfo.xcprivacy                  # Privacy Manifest App Store
 ├── android/
-│   ├── build.gradle.kts                                   # AGP + Kotlin + CMake C++17 + consumerProguardFiles (sem OpenCV)
-│   ├── consumer-rules.pro                                 # Regra R8/ProGuard preservando ponte JNI SphereNativeCore
+│   ├── build.gradle.kts                                   # AGP + Kotlin (sem build nativo)
 │   └── src/main/
-│       ├── cpp/
-│       │   ├── CMakeLists.txt                             # Compilação -O3 -fvisibility=hidden --gc-sections do sphere_core
-│       │   └── sphere_jni.cpp                             # Bindings JNI para SphereNativeCore
 │       └── kotlin/com/example/sphere_360/
-│           ├── Sphere360Plugin.kt                         # MethodChannel + EventChannels (orientation, progress)
-│           ├── SphereNativeCore.kt                        # Declarações external JNI
-│           ├── SphereReferencePanoramaGenerator.kt        # Orquestrador Android 4K (Brown-Conrady + sphere_core)
-│           ├── SpherePoseRefiner.kt                       # Refinamento visual via FAST-9/rBRIEF + 2-pt RANSAC + Joint BA
-│           ├── SphereGraphCutSeamFinder.kt                # Graph-Cut α-expansion (JNI + fallback Kotlin)
-│           ├── SphereMultiBandBlender.kt                  # Multi-Band esférico 5 níveis (JNI + fallback Kotlin)
-│           ├── SphereSeamFlowAligner.kt                   # Alinhamento local PyrLK na faixa de emenda
-│           ├── SphereVignetteCalibrator.kt                # Calibração radial de vinheta Goldman IRLS
-│           ├── SphereNadirPatcher.kt                      # Reconstrução gnomônica harmônica do nadir
+│           ├── Sphere360Plugin.kt                         # MethodChannel + EventChannel (orientation)
 │           ├── Camera2Controller.kt                       # Captura Camera2 nativa com guards API 28+
 │           ├── CameraOpticsReader.kt                      # Intrínsecos, FOV e LENS_DISTORTION (Brown-Conrady)
 │           └── RotationStreamHandler.kt                   # TYPE_ROTATION_VECTOR nativo
-├── cpp_tests/
-│   └── sphere_core_test.cpp                               # Suite nativa C++17 (Graph-Cut 3 rótulos, Multi-Band, BA, FAST/rBRIEF, PyrLK, Nadir)
+├── hook/build.dart                                        # Build hook: compila src/ com CMake e empacota a biblioteca no app
+├── tool/ffigen.dart                                       # Gera lib/src/native/sphere_core_bindings.g.dart
+├── src/
+│   ├── CMakeLists.txt                                     # Alvo sphere_core (-O3, símbolos ocultos, páginas de 16 KB)
+│   ├── include/sphere_core.h                              # API C exportada para o Dart
+│   ├── sphere_core.cpp                                    # Motor C++17 (Graph-Cut, Multi-Band, BA, FAST/rBRIEF, PyrLK, Nadir)
+│   ├── sphere_image.cpp                                   # Decodificação JPEG, orientação EXIF e features
+│   ├── sphere_stitch.cpp                                  # Projeção, emendas, ganhos e composição 4K
+│   ├── third_party/                                       # stb_image e stb_image_write
+│   └── test/                                              # Testes nativos C++17 (ctest)
 └── lib/
     ├── sphere_360.dart                                    # Barrel file público do plugin
     ├── core/
@@ -112,8 +104,10 @@ sphere_360/
         │   ├── models/                                    # SphereCaptureSession, SphereStoredSession, SpherePanoramaResult, SphereSessionStorageInfo
         │   ├── presentation/                              # SphereCaptureScreen, SphereStorageManagementScreen, SpherePanoramaViewer, SphereIncrementalPreview
         │   ├── services/                                  # SphereSessionStore, SpherePanoramaService, SphereCaptureFinalizer
+        │   ├── stitching/                                     # Orquestração do stitching: lentes, poses, metadados e chamadas FFI
         │   ├── guidance/                                  # Guias, estabilidade e rastreamento de captura
         │   ├── planning/ & optimization/ & coverage/      # Planejador esférico, cobertura e validação visual
+        ├── native/                                        # Bindings gerados pelo ffigen (não editar)
         ├── logging/
         │   └── sphere_logger.dart                         # Logger desacoplado com callback plugável (SphereLogger.configure)
         └── orientation/                                   # Modelos e histórico sincronizado de orientação IMU
@@ -123,11 +117,15 @@ sphere_360/
 
 ## 3. Núcleo Nativo C++17 Zero-OpenCV (`sphere_core`)
 
-Compartilhado entre Android (`CMakeLists.txt` + `sphere_jni.cpp`) e iOS (`Package.swift` + `sphere_360.podspec`), o núcleo em [`ios/sphere_360/Sources/sphere_core/sphere_core.cpp`](ios/sphere_360/Sources/sphere_core/sphere_core.cpp) entrega 100% de paridade fotogramétrica sem depender do AAR OpenCV:
+O núcleo fica em [`src/`](src/) e é o mesmo em todas as plataformas. O [*build hook*](https://dart.dev/tools/hooks) [`hook/build.dart`](hook/build.dart) o compila com [`native_toolchain_cmake`](https://pub.dev/packages/native_toolchain_cmake) sempre que o Flutter compila ou testa o app, e o Dart o chama pelos bindings `@Native` gerados com [`ffigen`](https://pub.dev/packages/ffigen). Não há JNI, nem código C++ no Gradle, SwiftPM ou CocoaPods.
+
+- **Requisito:** CMake instalado na máquina de desenvolvimento, inclusive para builds iOS (por exemplo, `brew install cmake ninja`). O app hospedeiro não precisa de configuração extra.
+- **Depois de alterar `src/include/sphere_core.h`:** regenere os bindings com `dart run tool/ffigen.dart`.
+- **Divisão de trabalho:** o Dart lê a sessão, valida as poses e grava o relatório em um *isolate*; o C++ faz todo o trabalho por pixel, decodificando uma foto por vez.
 
 | Estágio | Função C (`sphere_core.h`) | Algoritmo / Referência | Benefício |
 | :--- | :--- | :--- | :--- |
-| **1. Features & Matching** | `sphere_extract_features`, `sphere_match_descriptors` | FAST-9 + Harris + rBRIEF (256-bit) com *8×8 Spatial Grid Bucketing* e Hamming/Lowe POPCNT | Substitui OpenCV AKAZE/ORB (~15–55 MB → `< 300 KB`) e ativa refinamento visual no iOS. |
+| **1. Features & Matching** | `sphere_extract_features`, `sphere_match_descriptors` | FAST-9 + Harris + rBRIEF (256-bit) com *8×8 Spatial Grid Bucketing* e Hamming/Lowe POPCNT | Substitui OpenCV AKAZE/ORB (~15–55 MB → ~400 KB) e ativa refinamento visual no iOS. |
 | **2. Estimação Robusta SO(3)** | `sphere_ransac_2pt_rotation` | 2-Point TRIAD RANSAC com pré-filtro angular + refinamento exato 4×4 Jacobi Horn/Davenport | Elimina *outliers* em pares sobrepostos em poucos milissegundos. |
 | **3. Bundle Adjustment Conjunto** | `sphere_bundle_adjust_joint` | Levenberg-Marquardt + Huber loss + Cholesky exato + prior gravitacional anisotrópico + escala focal `f' = f·exp(s)` + *horizon leveling* | Fecha o loop 360° sem degraus e nivela o horizonte globalmente. |
 | **4. Distorção de Lente** | `sphere_distort_point`, `sphere_undistort_point` | Modelo radial/tangencial **Brown-Conrady** (`k1, k2, k3, p1, p2`) | Corrige curvatura residual em lentes *ultra-wide* no BA e na composição 4K. |
@@ -151,8 +149,8 @@ SphereLogger.configure((level, message, {tag, error, stackTrace}) {
 });
 ```
 
-### 4.2 Progresso Unificado de Stitching (`sphere_360/progress`)
-Tanto **Android** quanto **iOS** emitem eventos em tempo real no `EventChannel('sphere_360/progress')` durante `SpherePanoramaService.generate(...)`:
+### 4.2 Progresso do Stitching
+`SpherePanoramaService.progressEvents` emite eventos em tempo real durante `SpherePanoramaService.generate(...)`, nas etapas `reading_frames`, `refining_pose`, `projecting`, `optimizing_seams`, `composing_4k`, `encoding` e `done`:
 
 ```dart
 final panoramaService = SpherePanoramaService();
@@ -234,13 +232,13 @@ v_cam = normalize(q * (0, 0, -1) * q⁻¹)
 
 | Camada | Pacote / Componente | Papel no Plugin | Notas de Produção |
 | :--- | :--- | :--- | :--- |
-| **Núcleo Nativo** | `sphere_core` (C++17) | Stitching 4K completo (Android JNI + iOS SwiftPM/CocoaPods) | Zero OpenCV; compilado com `-O3 -fvisibility=hidden --gc-sections` (`< 300 KB`). |
+| **Núcleo Nativo** | `sphere_core` (C++17) | Stitching 4K completo (`hooks` + `native_toolchain_cmake` + `ffigen`) | Zero OpenCV; compilado com `-O3 -fvisibility=hidden` (~240 KB no iOS, ~400 KB no Android arm64). Exige CMake na máquina de desenvolvimento. |
 | **Câmera** | `camera: ^0.12.2` + `Camera2Controller` nativo | Preview, seleção da lente mais aberta, trava AE/AF e orientação retrato | Guards `Build.VERSION_CODES.P` (API 28+) para calibração/distorção no Android. |
 | **Armazenamento** | `path_provider: ^2.1.6` | Persistência de sessões, manifestos e auditoria de disco | Limpeza automática de arquivos temporários da câmera em `CapturePersistenceIsolate`. |
 | **Logger** | `SphereLogger` (nativo `dart:developer`) | Logging desacoplado com callback `SphereLogger.configure` | `talker_flutter` e `image_size_getter` foram removidos do plugin para zero conflito de versão. |
 | **Pipeline Espacial Dart** | `dchs_motion_sensors: ^3.0.0`, `vector_math: ^2.4.4`, `image: ^4.5.4`, `panorama_viewer: ^3.0.0` | Fallback IMU, álgebra `Float64`, `ProcessingIsolate` / `RectilinearAiEditService` e `EquirectangularPanoramaViewer` | Usados pelo pipeline modular em `lib/core/` e `lib/features/`. |
 | **Edição Retilínea por IA (Opcional)** | `RectilinearAiEditService` | Extração de viewports retilíneos/cubemap e *blend-back* com *feathering* | Cliente agnóstico de backend (via interface `RectilinearAiEditor` ou endpoint HTTP externo); o antigo servidor local `backend/server.py` foi removido. |
-| **Hardening Release** | `android/consumer-rules.pro`, `PrivacyInfo.xcprivacy`, `.pubignore` | Proteção JNI sob R8/ProGuard, conformidade App Store e pacote limpo | Evita `UnsatisfiedLinkError` em builds Release Android e exclui artefatos/builds da publicação. |
+| **Hardening Release** | `PrivacyInfo.xcprivacy`, `.pubignore` | Conformidade App Store e pacote limpo | Exclui artefatos/builds da publicação. |
 
 ---
 
@@ -268,16 +266,14 @@ flutter analyze
 flutter test
 
 # 3. Testes unitários do núcleo nativo C++17 (sphere_core)
-g++ -std=c++17 -O2 -Iios/sphere_360/Sources/sphere_core/include \
-  ios/sphere_360/Sources/sphere_core/sphere_core.cpp \
-  cpp_tests/sphere_core_test.cpp \
-  -o /tmp/sphere_core_test && /tmp/sphere_core_test && rm -f /tmp/sphere_core_test
+cmake -S src -B build/sphere_core -DSPHERE_CORE_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/sphere_core && ctest --test-dir build/sphere_core --output-on-failure
 
 # 4. Testes unitários Kotlin (Android)
 (cd example/android && ./gradlew :sphere_360:testDebugUnitTest)
 
-# 5. Testes unitários Swift (iOS — requer macOS / Xcode)
-swift test --package-path ios/sphere_360
+# 5. Stitching de ponta a ponta em um dispositivo ou simulador
+(cd example && flutter test integration_test/panorama_test.dart -d <device>)
 ```
 
 ---

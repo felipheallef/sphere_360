@@ -269,7 +269,7 @@ class SphereCaptureFinalizer {
       });
       final result = await panoramaService.generate(
         sessionDirectory: directory,
-        strategy: 'KOTLIN_REFERENCE_PDI',
+        strategy: 'MULTIBAND_4K',
         poseRefinement: 'VISUAL_REFINEMENT',
       );
       SphereLogger.info(

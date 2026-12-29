@@ -3,7 +3,7 @@ example/build/
 tool/
 codigo_algoritmo_sphere360/
 sphere_py/
-cpp_tests/
+src/test/
 *.jpg
 *.jpeg
 *.png

@@ -22,17 +22,11 @@ class Sphere360Plugin :
 
     private lateinit var orientationChannel: EventChannel
 
-    private lateinit var progressChannel: EventChannel
-
-    private var progressSink: EventChannel.EventSink? = null
-
     private lateinit var rotationHandler: RotationStreamHandler
 
     private lateinit var cameraOpticsReader: CameraOpticsReader
 
     private lateinit var camera2Controller: Camera2Controller
-
-    private lateinit var panoramaGenerator: SpherePanoramaGenerator
 
     private lateinit var captureVisualValidation: CaptureVisualValidation
 
@@ -49,8 +43,6 @@ class Sphere360Plugin :
             binding.applicationContext,
             binding.textureRegistry
         )
-
-        panoramaGenerator = SpherePanoramaGenerator()
 
         captureVisualValidation = CaptureVisualValidation()
 
@@ -74,19 +66,6 @@ class Sphere360Plugin :
         )
 
         orientationChannel.setStreamHandler(rotationHandler)
-
-        progressChannel = EventChannel(
-            binding.binaryMessenger,
-            "sphere_360/progress"
-        )
-        progressChannel.setStreamHandler(object : EventChannel.StreamHandler {
-            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                progressSink = events
-            }
-            override fun onCancel(arguments: Any?) {
-                progressSink = null
-            }
-        })
 
         cameraOpticsReader = CameraOpticsReader(
             binding.applicationContext
@@ -166,29 +145,6 @@ class Sphere360Plugin :
 
             "stopCamera2" -> {
                 camera2Controller.stop(result)
-            }
-
-            "generatePanorama" -> {
-                val sessionDirectory = call.argument<String>("sessionDirectory")
-                val strategy = call.argument<String>("strategy")
-                val poseRefinement = call.argument<String>("poseRefinement")
-                if (sessionDirectory.isNullOrBlank()) {
-                    result.error(
-                        "INVALID_SESSION_DIRECTORY",
-                        "Diretório da sessão não informado.",
-                        null
-                    )
-                    return
-                }
-                panoramaGenerator.generate(
-                    sessionDirectory,
-                    strategy,
-                    poseRefinement,
-                    result,
-                    progress = { stage, fraction ->
-                        progressSink?.success(mapOf("stage" to stage, "progress" to fraction))
-                    },
-                )
             }
 
             "validateCaptureOverlap" -> {
@@ -272,14 +228,10 @@ class Sphere360Plugin :
         binding: FlutterPlugin.FlutterPluginBinding
     ) {
         orientationChannel.setStreamHandler(null)
-        progressChannel.setStreamHandler(null)
-        progressSink = null
 
         rotationHandler.dispose()
 
         camera2Controller.dispose()
-
-        panoramaGenerator.dispose()
 
         captureVisualValidation.dispose()
 
